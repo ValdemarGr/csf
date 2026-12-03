@@ -39,6 +39,35 @@ class AssignmentBodyLayoutSuite extends FunSuite {
       "val result = (name = value, count = 1)\n")
   }
 
+  test("a named argument wraps call arguments before breaking after equals") {
+    val source = "object X{save(prepared=PreparedAssetValues(firstInput,secondInput),other=2)}"
+    val opener = "    prepared = PreparedAssetValues("
+
+    assertEquals(format(source, opener.length),
+      s"object X {\n  save(\n$opener\n      firstInput,\n      secondInput\n    ),\n    other = 2\n  )\n}\n")
+    assertEquals(format(source, opener.length - 1),
+      "object X {\n  save(\n    prepared =\n      PreparedAssetValues(\n" +
+        "        firstInput,\n        secondInput\n      ),\n    other = 2\n  )\n}\n")
+  }
+
+  test("a named argument breaks after equals before wrapping call type arguments") {
+    val source = "object X{save(prepared=PreparedAssetValues[FirstAssetType,SecondAssetType](firstInput,secondInput),other=2)}"
+    assertEquals(format(source, "    prepared = PreparedAssetValues[".length),
+      "object X {\n  save(\n    prepared =\n      PreparedAssetValues[\n" +
+        "        FirstAssetType,\n        SecondAssetType\n      ](firstInput, secondInput),\n    other = 2\n  )\n}\n")
+  }
+
+  test("a named argument breaks dots before its call arguments") {
+    val source = "object X{save(prepared=asset.client.build(firstInput,secondInput),other=2)}"
+    val prefix = "object X {\n  save(\n    prepared = asset\n      .client\n"
+    val inline = "      .build(firstInput, secondInput),"
+    val suffix = "\n    other = 2\n  )\n}\n"
+
+    assertEquals(format(source, inline.length), prefix + inline + suffix)
+    assertEquals(format(source, inline.length - 1),
+      prefix + "      .build(\n        firstInput,\n        secondInput\n      )," + suffix)
+  }
+
   test("mutable and regular assignment RHS expressions exceeding 40 columns move below equals") {
     val mutableText = "x" * (41 - "var value = \"\"".length)
     val assignedText = "x" * (41 - "  value = \"\"".length)

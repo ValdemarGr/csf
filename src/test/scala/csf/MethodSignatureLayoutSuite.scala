@@ -56,6 +56,13 @@ class MethodSignatureLayoutSuite extends FunSuite {
         "DB.insert(NonEmptyChain.one(header -> token))\n}\n")
   }
 
+  test("a fitting method signature moves its tuple receiver below equals before wrapping it") {
+    val source = "def read(using Env[IO]):IO[Auth0Config]=(firstArgument,secondArgument).mapN(Auth0Config.apply)"
+
+    assertEquals(format(source, 60),
+      "def read(using Env[IO]): IO[Auth0Config] =\n  (firstArgument, secondArgument).mapN(Auth0Config.apply)\n")
+  }
+
   test("a signature fitting exactly 100 columns keeps its first clause inline") {
     val name = "m" * (100 - "  def (value: Int): Result".length)
     val line = s"  def $name(value: Int): Result"

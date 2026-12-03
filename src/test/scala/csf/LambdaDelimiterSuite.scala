@@ -42,15 +42,14 @@ class LambdaDelimiterSuite extends FunSuite {
       ("_.value", "", "_.value"),
     ).foreach { case (lambda, header, body) =>
       val inline = if (header.isEmpty) body else s"$header $body"
-      val opening = if (header.isEmpty) "{" else s"{ $header"
       assertEquals(format(s"val result=values.map($lambda)"), s"val result = values.map($inline)\n")
-      assertEquals(format(s"val result=values.map{$lambda}"), s"val result = values.map$opening\n  $body\n}\n")
+      assertEquals(format(s"val result=values.map{$lambda}"), s"val result = values.map{ $inline }\n")
     }
     val partial = format("val result=values.collect({case Some(value)=>use(value)})")
     assert(partial.contains("values.collect("), partial)
     assert(partial.contains("{"), partial)
     assertEquals(format("val result=values.collect{case Some(value)=>use(value)}"),
-      "val result = values.collect{ case Some(value) =>\n  use(value)\n}\n")
+      "val result = values.collect{ case Some(value) => use(value) }\n")
   }
 
   test("single-expression lambda comments remain inside the source argument delimiters") {
@@ -88,8 +87,8 @@ class LambdaDelimiterSuite extends FunSuite {
     val parenthesized = format(s"val result=values.map(_.combine($first,$second))")
     val braced = format(s"val result=values.map{_.combine($first,$second)}")
 
-    assert(parenthesized.contains("values.map("), parenthesized)
-    assert(braced.contains("values.map{"), braced)
+    assert(parenthesized.contains(".map("), parenthesized)
+    assert(braced.contains(".map{"), braced)
     assert(parenthesized.linesIterator.forall(_.length <= 100), parenthesized)
     assert(braced.linesIterator.forall(_.length <= 100), braced)
   }
@@ -118,9 +117,9 @@ class LambdaDelimiterSuite extends FunSuite {
 
   test("infix curried and wrapped lambda arguments retain their source delimiters") {
     assertEquals(format("val result=values map (_.id)"), "val result = values map (_.id)\n")
-    assertEquals(format("val result=values map {_.value}"), "val result =\n  values map{\n    _.value\n  }\n")
+    assertEquals(format("val result=values map {_.value}"), "val result = values map{ _.value }\n")
     assertEquals(format("val result=select(context)(_.value)"), "val result = select(context)(_.value)\n")
-    assertEquals(format("val result=select(context){_.value}"), "val result = select(context){\n  _.value\n}\n")
+    assertEquals(format("val result=select(context){_.value}"), "val result = select(context){ _.value }\n")
     val wrapped = format("val result=values.map({{{_.value}}})")
     assert(wrapped.contains("values.map("), wrapped)
     assertEquals(wrapped.count(_ == '{'), 3, wrapped)

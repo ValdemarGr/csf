@@ -2,6 +2,7 @@ package csf
 
 import cats.effect.IO
 import cats.syntax.all.*
+import csf.layout.ImmutablePrettyPrinter
 import fs2.Stream
 import fs2.io.file.{CopyFlag, CopyFlags, Files, Path}
 import scala.meta.*
@@ -29,8 +30,8 @@ object Formatter {
     Either.catchNonFatal(Parse.parseSource(Input.String(source)))
       .leftMap(error => FormatError.Parse(error.toString)).flatMap {
       case Parsed.Success(tree) =>
-        Printer.print(tree, options).map { doc =>
-          val rendered = doc.render(options.columns)
+        Printer.print(tree, options).map { layout =>
+          val rendered = ImmutablePrettyPrinter.render(ImmutablePrettyPrinter.compile(layout), options.columns)
           if (rendered.isEmpty) "" else rendered.replaceAll("\n+$", "") + "\n"
         }
       case error: Parsed.Error => Left(FormatError.Parse(error.toString))

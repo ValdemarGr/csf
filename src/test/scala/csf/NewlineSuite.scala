@@ -172,23 +172,23 @@ class NewlineSuite extends FunSuite {
 
   test("a unit result after a unit-valued binding needs no separator") {
     val expected = """val d = env.context.commands.addHandler[Unit](
-      |    for {
-      |      _ <- Setup.unit
-      |    } yield { (req, res) =>
-      |      val _ = ()
-      |      ()
-      |    }
-      |  )
+      |  for {
+      |    _ <- Setup.unit
+      |  } yield { (req, res) =>
+      |    val _ = ()
+      |    ()
+      |  }
+      |)
       |""".stripMargin
 
     check(expected, expected)
-    check(expected.replace("val _ = ()\n      ()", "val _ = { () }; { () }"), expected)
+    check(expected.replace("val _ = ()\n    ()", "val _ = { () }; { () }"), expected)
   }
 
   test("a standalone unit expression follows a completed call with the ordinary gap") {
     check("def run = { call(); () }", "def run = {\n  call()\n  ()\n}\n")
     check("def run = { call{ x => x }\n\n// next\n() }",
-      "def run = {\n  call{ x =>\n    x\n  }\n\n  // next\n  ()\n}\n")
+      "def run = {\n  call{ x => x }\n\n  // next\n  ()\n}\n")
   }
 
   test("a blank line separates unit from a preceding postfix expression") {

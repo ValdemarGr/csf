@@ -30,34 +30,34 @@ class PartialFunctionLayoutSuite extends FunSuite {
     assertEquals(Formatter.format(result), Right(result))
   }
 
-  test("short single-case arguments keep the case header on the call line") {
+  test("short single-case arguments stay on the call line") {
     check("val result=values.map{case Some(x)=>f(x)}",
-      "val result = values.map{ case Some(x) =>\n  f(x)\n}\n")
+      "val result = values.map{ case Some(x) => f(x) }\n")
   }
 
-  test("a use case argument nests its body under the chain tail when its header fits") {
+  test("a use case argument uses its call indent when the chain stays inline") {
     check("val result=resource.acquire.use{case(send,outbox)=>{prepare(send);outbox.persist(send)}}",
       "val result = resource.acquire.use{ case (send, outbox) =>\n" +
-        "    prepare(send)\n    outbox.persist(send)\n  }\n")
+        "  prepare(send)\n  outbox.persist(send)\n}\n")
   }
 
   test("tuple case headers stay inline above multiline constructor bodies") {
     val attribute = "attribute" + "x" * 85
     check(s"val result=rows.map{case(name,values)=>Attribute($attribute,values.map(render).mkString(\",\"))}",
-      "val result = rows.map{ case (name, values) =>\n" +
-        s"  Attribute(\n    $attribute,\n    values.map(render).mkString(\",\")\n  )\n}\n")
+      "val result = rows\n  .map{ case (name, values) =>\n" +
+        s"    Attribute(\n      $attribute,\n      values.map(render).mkString(\",\")\n    )\n  }\n")
   }
 
   test("short guarded case headers remain on the call line") {
     check("val result=values.collect{case x if p(x)=>f(x)}",
-      "val result = values.collect{ case x if p(x) =>\n  f(x)\n}\n")
+      "val result = values.collect{ case x if p(x) => f(x) }\n")
   }
 
-  test("wide tuple patterns wrap before a short body on the next line") {
+  test("wide tuple patterns wrap while a fitting body stays with the arrow") {
     val first = "first" + "Identifier" * 5
     val second = "second" + "Identifier" * 5
     check(s"val result=rows.map{case($first,$second)=>$first}",
-      s"val result = rows.map{ case (\n    $first,\n    $second\n  ) =>\n  $first\n}\n")
+      s"val result = rows\n  .map{ case (\n      $first,\n      $second\n    ) => $first }\n")
   }
 
   test("block comments in a case body occupy standalone lines") {
@@ -84,67 +84,66 @@ class PartialFunctionLayoutSuite extends FunSuite {
 
   test("nested and infix calls apply the same single-case argument layout") {
     check("val result=wrap(values.map{case Some(x)=>f(x)})",
-      "val result = wrap(\n  values.map{ case Some(x) =>\n    f(x)\n  }\n)\n")
+      "val result = wrap(values.map{ case Some(x) => f(x) })\n")
     check("val result=values map {case Some(x)=>f(x)}",
-      "val result =\n  values map{ case Some(x) =>\n    f(x)\n  }\n")
+      "val result = values map{ case Some(x) => f(x) }\n")
   }
 
   test("qualified Carleasing patterns remain attached to their call") {
     check("val previousToken=existing.collect{case model.FinancingPartner.ApiIntegration.Carleasing(_,value)=>value}",
-      "val previousToken = existing.collect{ case model.FinancingPartner.ApiIntegration.Carleasing(\n    _,\n    value\n  ) =>\n  value\n}\n")
+      "val previousToken = existing\n  .collect{ case model.FinancingPartner.ApiIntegration.Carleasing(_, value) => value }\n")
     check(
-      "object Example{def run=input match{case _=>{val previousToken=existing.collect{case model.FinancingPartner.ApiIntegration.Carleasing(_,value)=>value};previousToken}}}",
-      "object Example {\n  def run =\n    input match {\n      case _ =>\n        val previousToken = existing.collect{ case model.FinancingPartner.ApiIntegration.Carleasing(\n            _,\n            value\n          ) =>\n          value\n        }\n        previousToken\n    }\n}\n",
+      "object Example{def run=input match{case _=>{val previousToken=partners.collectCarleasingTokens{case model.FinancingPartner.ApiIntegration.Carleasing(_,value)=>value};previousToken}}}",
+      "object Example {\n  def run =\n    input match {\n      case _ =>\n        val previousToken = partners\n" +
+        "          .collectCarleasingTokens{ case model.FinancingPartner.ApiIntegration.Carleasing(\n" +
+        "              _,\n              value\n            ) => value }\n" +
+        "        previousToken\n    }\n}\n",
     )
   }
 
-  test("a case header fitting exactly 100 columns remains inline") {
-    val name = "p" * (100 - "val result = values.map{ case Some() =>".length)
-    val header = s"val result = values.map{ case Some($name) =>"
+  test("case body and closing brace stay inline at 100 columns and wrap together at 101") {
+    val body = "p" * (100 - "  mapRows{ case Some(x) =>  }".length)
+    val line = s"  mapRows{ case Some(x) => $body }"
+    val longerBody = body + "p"
 
-    assertEquals(header.length, 100)
-    check(s"val result=values.map{case Some($name)=>v}", s"$header\n  v\n}\n")
-  }
-
-  test("a case header one column over wraps the extractor arguments") {
-    val name = "p" * (101 - "val result = values.map{ case Some() =>".length)
-
-    assertEquals(s"val result = values.map{ case Some($name) =>".length, 101)
-    check(s"val result=values.map{case Some($name)=>v}",
-      s"val result = values.map{ case Some(\n    $name\n  ) =>\n  v\n}\n")
+    assertEquals(line.length, 100)
+    check(s"object Example{mapRows{case Some(x)=>$body}}", s"object Example {\n$line\n}\n")
+    check(s"object Example{mapRows{case Some(x)=>$longerBody}}",
+      s"object Example {\n  mapRows{ case Some(x) =>\n    $longerBody\n  }\n}\n")
   }
 
   test("an attached extractor header fitting exactly 100 columns keeps its arguments inline") {
-    val name = "p" * (100 - "val result = values.map{ case Qualified.Pair(, second) =>".length)
-    val header = s"val result = values.map{ case Qualified.Pair($name, second) =>"
+    val name = "p" * (100 - "  mapRows{ case Qualified.Pair(, second) =>".length)
+    val header = s"  mapRows{ case Qualified.Pair($name, second) =>"
 
     assertEquals(header.length, 100)
-    check(s"val result=values.map{case Qualified.Pair($name,second)=>value}",
-      s"$header\n  value\n}\n")
+    check(s"object Example{mapRows{case Qualified.Pair($name,second)=>value}}",
+      s"object Example {\n$header\n    value\n  }\n}\n")
   }
 
   test("a 101-column attached extractor header wraps arguments without moving case off the call line") {
-    val name = "p" * (101 - "val result = values.map{ case Qualified.Pair(, second) =>".length)
+    val name = "p" * (101 - "  mapRows{ case Qualified.Pair(, second) =>".length)
 
-    assertEquals(s"val result = values.map{ case Qualified.Pair($name, second) =>".length, 101)
-    check(s"val result=values.map{case Qualified.Pair($name,second)=>value}",
-      s"val result = values.map{ case Qualified.Pair(\n    $name,\n    second\n  ) =>\n  value\n}\n")
+    assertEquals(s"  mapRows{ case Qualified.Pair($name, second) =>".length, 101)
+    check(s"object Example{mapRows{case Qualified.Pair($name,second)=>value}}",
+      s"object Example {\n  mapRows{ case Qualified.Pair(\n      $name,\n      second\n    ) => value }\n}\n")
   }
 
   test("guards remain attached and their own argument clauses wrap when necessary") {
     check("val result=values.collect{case Some(value) if allowed(value)=>value}",
-      "val result = values.collect{ case Some(value) if allowed(value) =>\n  value\n}\n")
-    check("val result=carleasingResultsWithMetadata.collect{case Qualified.Carleasing(_,value) if allowed(value)=>value}",
-      "val result = carleasingResultsWithMetadata.collect{ case Qualified.Carleasing(_, value) if allowed(\n    value\n  ) =>\n  value\n}\n")
+      "val result = values.collect{ case Some(value) if allowed(value) => value }\n")
+    check("object Example{collectCarleasingResultsWithAdditionalMetadata{case Qualified.Carleasing(_,value) if allowed(value)=>value}}",
+      "object Example {\n  collectCarleasingResultsWithAdditionalMetadata{ case Qualified.Carleasing(_, value) if allowed(\n" +
+        "      value\n    ) => value }\n}\n")
   }
 
   test("multistatement bodies share the same indent with inline and wrapped extractor arguments") {
-    val name = "p" * (101 - "val result = values.map{ case Qualified.Pair(, second) =>".length)
+    val name = "p" * (101 - "  mapRows{ case Qualified.Pair(, second) =>".length)
 
-    check("val result=values.map{case Some(value)=>{prepare(value);use(value)}}",
-      "val result = values.map{ case Some(value) =>\n  prepare(value)\n  use(value)\n}\n")
-    check(s"val result=values.map{case Qualified.Pair($name,second)=>{prepare(value);use(value)}}",
-      s"val result = values.map{ case Qualified.Pair(\n    $name,\n    second\n  ) =>\n  prepare(value)\n  use(value)\n}\n")
+    check("object Example{mapRows{case Some(value)=>{prepare(value);use(value)}}}",
+      "object Example {\n  mapRows{ case Some(value) =>\n    prepare(value)\n    use(value)\n  }\n}\n")
+    check(s"object Example{mapRows{case Qualified.Pair($name,second)=>{prepare(value);use(value)}}}",
+      s"object Example {\n  mapRows{ case Qualified.Pair(\n      $name,\n      second\n    ) =>\n    prepare(value)\n    use(value)\n  }\n}\n")
   }
 
   test("leading and footer comments retain case and body indentation") {

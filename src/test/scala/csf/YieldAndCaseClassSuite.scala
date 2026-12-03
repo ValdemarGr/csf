@@ -45,7 +45,8 @@ class YieldAndCaseClassSuite extends FunSuite {
     val second = "second" + "Argument" * 5
     val result = format(s"val result=for(x<-xs)yield{combine($first,$second)}")
 
-    assert(result.contains("} yield combine(\n"), result)
+    assertEquals(result,
+      s"val result =\n  for {\n    x <- xs\n  } yield\n    combine(\n      $first,\n      $second\n    )\n")
     assert(result.linesIterator.forall(_.length <= 100), result)
   }
 
@@ -53,14 +54,14 @@ class YieldAndCaseClassSuite extends FunSuite {
     val receiver = "r" * 80
     val result = format(s"val result=for(x<-xs)yield{$receiver.first().second()}")
 
-    assert(result.contains(s"} yield $receiver\n"), result)
-    assert(!result.contains("} yield {"), result)
+    assertEquals(result,
+      s"val result =\n  for {\n    x <- xs\n  } yield\n    $receiver\n      .first()\n      .second()\n")
     assert(result.linesIterator.forall(_.length <= 100), result)
   }
 
   test("yield drops a leading-only wrapper and retains blocks with footer comments") {
     val leading = format("val result=for(x<-xs)yield{/* before */x}")
-    assert(!leading.contains("} yield {"), leading)
+    assertEquals(leading, "val result =\n  for {\n    x <- xs\n  } yield\n    /* before */\n    x\n")
     List(
       "val result=for(x<-xs)yield{x // footer\n}",
       "val result=for(x<-xs)yield{/* before */x /* footer */}",
@@ -71,6 +72,14 @@ class YieldAndCaseClassSuite extends FunSuite {
       val result = format(source)
       assert(result.contains("} yield {"), result)
     }
+  }
+
+  test("a leading comment and its conditional yield share the continuation indent") {
+    val source = "val result=for(x<-xs)yield // note\nif(ready){x}else{fallback}"
+    val expected = "val result =\n  for {\n    x <- xs\n  } yield\n    // note\n" +
+      "    if ready then {\n      x\n    } else {\n      fallback\n    }\n"
+
+    assertEquals(format(source), expected)
   }
 
   test("multiple statements and declaration-only yield bodies keep their block") {

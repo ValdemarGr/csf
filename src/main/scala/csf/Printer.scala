@@ -1,44 +1,89 @@
 package csf
 
-import org.typelevel.paiges.Doc
+import csf.layout.ImmutablePrettyPrinter.{Layout, Layout as L}
 import scala.collection.mutable.ArrayBuffer
 import scala.meta.*
 import scala.meta.internal.prettyprinters.TreeSyntacticGroup
 import scala.meta.internal.tokens.Chars.isOperatorPart
+import scala.meta.internal.trees.XtensionTreesName
 import scala.meta.trees.Origin
 
 private[csf] object Printer {
-  private val assignmentSeparator = Doc.text(" =")
-  private val functionArrow = Doc.text(" => ")
-  private val arrowSuffix = Doc.text(" =>")
-  private val casePrefix = Doc.text("case ")
-  private val commaSpace = Doc.comma + Doc.space
-  private val commaLine = Doc.comma + Doc.line
-  private val softCloseParen = Doc.lineBreak + Doc.char(')')
-  private val softCloseBrace = Doc.line + Doc.char('}')
-  private val emptyParentheses = Doc.empty.tightBracketBy(Doc.char('('), Doc.char(')'))
+  // Nested groups expose a single rank to their parent.
+  private val infixPrio = 6
+  private val dotsPrio = 5
+  private val equalsPrio = 4
+  private val exprPrio = 3
+  private val namedArgEqualsPrio = 2
+  private val receiverPrio = 1
 
-  private final case class ExprDoc(body: Doc, tail: Option[Doc] = None) {
-    def doc: Doc = body + tail.getOrElse(Doc.empty)
+  private val assignmentSeparator = L.text(" =")
+  private val functionArrow = L.text(" => ")
+  private val arrowSuffix = L.text(" =>")
+  private val casePrefix = L.text("case ")
+  private val commaSpace = L.comma + L.space
+  private val commaLine = L.comma + L.line
+  private val softCloseBrace = L.line + L.char('}')
+  private val emptyParentheses = L.text("()")
 
-    def nested(amount: Int): ExprDoc =
-      if (amount == 0) this else ExprDoc(body.nested(amount), tail.map(_.nested(amount)))
+  private def delimited(left: Layout, body: Layout, right: Layout, edge: Layout = L.lineBreak): Layout =
+    (left + (edge + body).hardIndent(2) + edge + right).grouped
+
+  private enum ChainStep {
+    case Select(name: Layout, leading: Option[Layout])
+    case Suffix(body: Layout)
+
+    def doc(edge: Layout): Layout = this match {
+      case Select(name, leading) => leading.getOrElse(edge) + L.char('.') + name
+      case Suffix(body) => body
+    }
   }
 
-  private final case class Chain(base: Term, suffixes: Vector[Term], breakable: Boolean)
+  private final case class Chain(base: Term, suffixes: Vector[Term], allowDotBreaks: Boolean)
+
+  private final case class InfixStep(operator: Layout, operand: Layout)
+
+  private final case class InfixPart(
+      first: Layout,
+      rest: Vector[InfixStep] = Vector.empty,
+      multiline: Boolean = false,
+  ) {
+    def doc: Layout = if (rest.isEmpty) first else body.grouped
+
+    def body: Layout = if (rest.isEmpty) first.grouped.prio(exprPrio) else {
+      val edge = if (multiline) L.hardLine else L.line.prio(infixPrio)
+      def operand(value: Layout): Layout = value.grouped.prio(exprPrio)
+      val tail = edge + operand(rest.head.operand) + L.cat(rest.iterator.drop(1).map { step =>
+        step.operator + edge + operand(step.operand)
+      })
+      val continuation = if (multiline) tail.hardIndent(2) else tail.indent(2).prio(infixPrio)
+      operand(first) + rest.head.operator + continuation
+    }
+
+    def surround(leading: Layout, trailing: Layout): InfixPart =
+      if (rest.isEmpty) copy(first = leading + first + trailing)
+      else if (trailing.isEmpty) copy(first = leading + first)
+      else {
+        val last = rest.last
+        copy(first = leading + first,
+          rest = rest.updated(rest.size - 1, last.copy(operand = last.operand + trailing)),
+          multiline = true)
+      }
+  }
 
   private enum InfixWork {
-    case Visit(value: Term, indent: Int, chained: Boolean)
-    case Operand(outer: Term.ApplyInfix, value: Term, indent: Int)
-    case Operator(value: Term.ApplyInfix, indent: Int, leading: Doc, before: Int, chained: Boolean)
-    case Finish(leading: Doc, before: Int, beforeComments: Int, lhs: Doc, op: Doc, types: Doc, chained: Boolean,
-        chainOperator: Boolean, attached: Boolean)
-    case CloseBlock(value: Term.Block, indent: Int, leading: Doc)
+    case Visit(value: Term)
+    case Operand(outer: Term.ApplyInfix, value: Term)
+    case Operator(value: Term.ApplyInfix, leading: Layout, before: Int)
+    case Finish(leading: Layout, before: Int, beforeComments: Int, lhs: InfixPart, name: Term.Name,
+        operator: Layout, attached: Boolean)
+    case CloseBlock(value: Term.Block, leading: Layout)
+    case CloseGroup
     case CloseParens(before: Int)
-    case CloseArgument(value: Term.ArgClause, indent: Int, before: Int)
+    case CloseArgument(value: Term.ArgClause, before: Int)
   }
 
-  def print(source: Source, options: FormatOptions): Either[FormatError, Doc] = {
+  def print(source: Source, options: FormatOptions): Either[FormatError, Layout] = {
     try Right(new Renderer(source, options).print())
     catch { case error: FormatError => Left(error) }
   }
@@ -51,33 +96,33 @@ private[csf] object Printer {
     private var commentIndex = 0
     private var hardLineCount = 0
 
-    def print(): Doc = tree(source, 0)
+    def print(): Layout = tree(source)
 
-    // Track mandatory breaks while building Docs, without rendering them again.
-    private def hardLine: Doc = {
+    // Track mandatory breaks while building the layout.
+    private def hardLine: Layout = {
       hardLineCount += 1
-      Doc.hardLine
+      L.hardLine
     }
 
-    private def parenthesized(body: => Doc): Doc = {
+    private def parenthesized(body: => Layout): Layout = {
       val before = hardLineCount
       val contents = body
       parenthesized(contents, hardLineCount != before)
     }
 
-    private def parenthesized(contents: Doc, multiline: Boolean): Doc =
-      if (multiline) Doc.char('(') + (hardLine + contents).nested(2) + hardLine + Doc.char(')')
-      else contents.tightBracketBy(Doc.char('('), Doc.char(')'))
+    private def parenthesized(contents: Layout, multiline: Boolean): Layout =
+      if (multiline) L.char('(') + (hardLine + contents).hardIndent(2) + hardLine + L.char(')')
+      else delimited(L.char('('), contents, L.char(')'))
 
-    private def controlCondition(condition: Term, keyword: String, indent: Int): Doc =
+    private def controlCondition(condition: Term, keyword: String): Layout =
       options.controlSyntax match {
         case ControlSyntax.New =>
-          val leading = leadingComments(condition, indent + 2, lineStart = true)
-          val contents = if (leading.isEmpty) Doc.space + syntax(condition, indent)
-          else (hardLine + leading + syntax(condition, indent + 2)).nested(2)
-          contents + Doc.space + Doc.text(keyword)
+          val leading = leadingComments(condition, lineStart = true)
+          val contents = if (leading.isEmpty) L.space + syntax(condition)
+          else (hardLine + leading + syntax(condition)).hardIndent(2)
+          contents + L.space + L.text(keyword)
         case ControlSyntax.Old =>
-          Doc.space + parenthesized(tree(condition, indent + 2, lineStart = true))
+          L.space + parenthesized(tree(condition, lineStart = true))
       }
 
     @annotation.tailrec
@@ -92,96 +137,100 @@ private[csf] object Printer {
       case _ => value
     }
 
-    private def arrowTail(indent: Int)(body: => Doc): Doc =
-      expressionTail(indent)(ExprDoc(body))
+    private def arrowTail(amount: Int)(body: => Layout): Layout =
+      expressionTail(amount)(body)
 
-    private def expressionTail(indent: Int, leading: Doc = Doc.empty)(body: => ExprDoc): Doc = {
+    private def continuation(body: Layout, priority: Int = 0, amount: Int = 2): Layout =
+      (L.line.prio(priority) + body).indent(amount).prio(priority)
+
+    private def hardContinuation(body: Layout, amount: Int = 2): Layout =
+      (hardLine + body).hardIndent(amount)
+
+    private def expressionTail(amount: Int, priority: Int = 0)(body: => Layout): Layout = {
       val before = hardLineCount
       val beforeComments = commentIndex
-      val expr = body
-      val first = leading + expr.body
-      expr.tail match {
-        case Some(tail) =>
-          val separator = if (leading.isEmpty) Doc.line else hardLine
-          ((separator + first).grouped + tail).nested(indent)
-        case None =>
-          val multiline = leading.nonEmpty || hardLineCount != before ||
-            (commentIndex > beforeComments && commentTokens(commentIndex - 1).text.startsWith("//"))
-          if (first.isEmpty) Doc.empty
-          else if (multiline) (hardLine + first).nested(indent)
-          else (Doc.line + first).nested(indent).grouped
-      }
+      val contents = body
+      val multiline = hardLineCount != before ||
+        (commentIndex > beforeComments && commentTokens(commentIndex - 1).text.startsWith("//"))
+      if (contents.isEmpty) L.empty
+      else if (multiline) hardContinuation(contents, amount)
+      else continuation(contents, priority, amount).grouped
     }
 
-    private def assignmentBody(value: Tree, indent: Int, allowBreak: Boolean = true): Doc = {
-      val body = if (!allowBreak) namedAssignmentBody(value, indent) else value match {
-        case block: Term.Block if argumentBlock(block) => argumentAssignmentBody(block, indent)
+    private def withRhsFooter(term: Term, expr: Layout): Layout = {
+      val footer = tokenComments(term, term.endOffset)
+      if (footer.isEmpty) expr else expr + hardLine + footer
+    }
+
+    private def assignmentContinuation(body: Layout, multiline: Boolean, priority: Int = equalsPrio): Layout =
+      (if (multiline) hardContinuation(body) else continuation(body, priority)).grouped
+
+    private def assignmentBody(value: Tree, allowBreak: Boolean = true, callEqualsPrio: Int = equalsPrio): Layout = {
+      val body = if (!allowBreak) namedAssignmentBody(value) else value match {
+        case block: Term.Block if argumentBlock(block) => argumentAssignmentBody(block)
         case term: Term => {
           val canonical = expression(term)
           canonical match {
-            case _: Term.Block => Doc.space + requiredBlock(term, indent, compactEmpty = false)
-            case _ if bracedLambda(canonical) => Doc.space + tree(term, indent)
+            case _: Term.Block => L.space + requiredBlock(term, compactEmpty = false)
+            case _ if bracedLambda(canonical) => L.space + tree(term)
             case _ if rhsCommentNeedsBlock(term, canonical) =>
-              Doc.space + requiredBlock(term, indent, compactEmpty = false)
-            case _: Term.PartialFunction => Doc.space + tree(term, indent)
+              L.space + requiredBlock(term, compactEmpty = false)
+            case _: Term.PartialFunction => L.space + tree(term)
             case call: (Term.Apply | Term.ApplyType | Term.Select) =>
-              val leading = leadingComments(term, indent + 2, lineStart = true)
+              val leading = leadingComments(term, lineStart = true)
               val parts = chainStructure(call)
-              val inlineCall = leading.isEmpty && parts.suffixes.exists {
+              val hasArguments = parts.suffixes.exists {
                 case step: Term.Apply =>
                   val args = step.argClause
                   args.values.nonEmpty || args.mod.nonEmpty ||
                     (firstCommentLine(args.endOffset).nonEmpty && args.tokens.exists(_.isInstanceOf[Token.Comment]))
                 case _ => false
               }
-              val depth = if (inlineCall) indent else indent + 2
-              def emitCall(): ExprDoc = {
-                val expr = chain(parts, depth)
-                val footer = tokenComments(term, term.endOffset, depth)
-                if (footer.isEmpty) expr
-                else expr.tail match {
-                  case Some(tail) => expr.copy(tail = Some(tail + hardLine + footer))
-                  case None => ExprDoc(expr.body + hardLine + footer)
-                }
-              }
-              if (inlineCall) Doc.space + emitCall().doc
-              else expressionTail(2, leading)(emitCall())
-            case _ => arrowTail(2)(tree(term, indent + 2, lineStart = true))
+              val before = hardLineCount
+              val rhs = leading + withRhsFooter(term, chainBody(parts))
+              val priority = if (hasArguments) callEqualsPrio else equalsPrio
+              assignmentContinuation(rhs, leading.nonEmpty || (!hasArguments && hardLineCount != before), priority)
+            case call: Term.ApplyInfix =>
+              val leading = leadingComments(term, lineStart = true)
+              val before = hardLineCount
+              val rhs = leading + withRhsFooter(term, infix(call).body)
+              assignmentContinuation(rhs, leading.nonEmpty || hardLineCount != before)
+            case _ => expressionTail(2, priority = equalsPrio)(tree(term, lineStart = true).grouped.prio(exprPrio))
           }
         }
-        case _: Ctor.Block => Doc.space + tree(value, indent)
-        case refinement: Type.Refine if refinement.tpe.isEmpty => Doc.space + tree(value, indent)
-        case _ => arrowTail(2)(tree(value, indent + 2, lineStart = true))
+        case _: Ctor.Block => L.space + tree(value)
+        case refinement: Type.Refine if refinement.tpe.isEmpty => L.space + tree(value)
+        case _ => expressionTail(2, priority = equalsPrio)(tree(value, lineStart = true).grouped.prio(exprPrio))
       }
       assignmentSeparator + body
     }
 
-    private def argumentAssignmentBody(block: Term.Block, indent: Int): Doc = {
+    private def argumentAssignmentBody(block: Term.Block): Layout = {
       val owner = block.parent.getOrElse(block)
       var index = commentIndex
       while (index < commentTokens.length && commentTokens(index).end <= block.endOffset) index += 1
       val footer = index < commentTokens.length && commentTokens(index).end <= owner.endOffset
-      if (footer) Doc.space + parenthesized {
-        val contents = tree(block, indent + 2, lineStart = true)
-        contents + hardLine + tokenComments(owner, owner.endOffset, indent + 2)
+      if (footer) L.space + parenthesized {
+        val contents = tree(block, lineStart = true)
+        contents + hardLine + tokenComments(owner, owner.endOffset)
       }
-      else Doc.space + tree(block, indent)
+      else L.space + tree(block)
     }
 
-    private def namedAssignmentBody(value: Tree, indent: Int): Doc = {
+    private def namedAssignmentBody(value: Tree): Layout = {
       val before = hardLineCount
       // Sequence patterns cannot be parenthesized or start an indentation region.
       val repeated = value.isInstanceOf[Pat.Repeated]
-      val leading = leadingComments(value, if (repeated) indent else indent + 2, lineStart = true)
+      val leading = leadingComments(value, lineStart = true)
       if (hardLineCount == before || repeated) {
-        val body = tree(value, indent)
-        (if (leading.isEmpty) Doc.space else hardLine + leading) + body
+        val body = tree(value)
+        (if (leading.isEmpty) L.space else hardLine + leading) + body
       } else {
-        val body = leading + tree(value, indent + 2)
+        val body = leading + tree(value)
         val owner = value.parent.getOrElse(value)
-        val footer = tokenComments(owner, owner.endOffset, indent + 2)
+        val footer = tokenComments(owner, owner.endOffset)
         val contents = if (footer.isEmpty) body else body + hardLine + footer
-        Doc.space + parenthesized(contents, multiline = true)
+        L.space + parenthesized(contents, multiline = true)
       }
     }
 
@@ -215,59 +264,59 @@ private[csf] object Printer {
       case _ => false
     }
 
-    private def closeArrowArgument(body: => Doc): Doc = {
+    private def closeArrowArgument(body: => Layout): Layout = {
       val before = hardLineCount
       val contents = body
-      if (hardLineCount != before) contents + hardLine + Doc.char('}')
+      if (hardLineCount != before) contents + hardLine + L.char('}')
       else (contents + softCloseBrace).grouped
     }
 
-    private def bracedArrowHead(header: => Doc): Doc = {
+    private def bracedArrowHead(header: => Layout): Layout = {
       val before = hardLineCount
       val contents = header
-      val opening = if (hardLineCount != before) hardLine else Doc.space
-      Doc.char('{') + (opening + contents).nested(2)
+      val opening = if (hardLineCount != before) hardLine else L.space
+      L.char('{') + (opening + contents).hardIndent(2)
     }
 
-    private def arrowBody(header: => Doc, braced: Boolean = false)(body: => Doc): Doc = {
+    private def arrowBody(header: => Layout, braced: Boolean = false)(body: => Layout): Layout = {
       if (braced) closeArrowArgument(bracedArrowHead(header) + arrowTail(2)(body))
-      else header + arrowTail(2)(body)
+      else (header + arrowTail(2)(body).prio(1)).grouped
     }
 
-    private def templateHeader(value: Template, indent: Int): Doc = {
+    private def templateHeader(value: Template): Layout = {
       val givenDefinition = value.parent.collect { case definition: Defn.Given => definition }
       val isAnonymous = value.parent.exists(_.isInstanceOf[Term.NewAnonymous])
       val ancestry = value.earlyClause.toVector ++ value.inits.iterator.toVector
-      val inherited = if (ancestry.isEmpty) Doc.empty
+      val inherited = if (ancestry.isEmpty) L.empty
       else {
-        val keyword = if (givenDefinition.nonEmpty || isAnonymous) Doc.empty else Doc.text("extends")
+        val keyword = if (givenDefinition.nonEmpty || isAnonymous) L.empty else L.text("extends")
         val parents = ancestry.iterator.zipWithIndex.map { case (parent, index) =>
-          if (keyword.isEmpty && index == 0) tree(parent, indent) else spaced(parent, indent)
+          if (keyword.isEmpty && index == 0) tree(parent) else spaced(parent)
         }.toVector
-        keyword + Doc.intercalate(Doc.text(" with"), parents)
+        keyword + L.intercalate(L.text(" with"), parents)
       }
-      val derived = value.derives.iterator.map(spaced(_, indent)).toVector
-      val derives = if (derived.isEmpty) Doc.empty
-      else Doc.text("derives") + Doc.intercalate(Doc.comma, derived)
+      val derived = value.derives.iterator.map(spaced(_)).toVector
+      val derives = if (derived.isEmpty) L.empty
+      else L.text("derives") + L.intercalate(L.comma, derived)
       val withBody = givenDefinition.exists(definition => !givenUsesArrows(definition.paramClauseGroups))
-      Doc.spread(Vector(inherited, derives, if (withBody) Doc.text("with") else Doc.empty).filter(_.nonEmpty))
+      L.spread(Vector(inherited, derives, if (withBody) L.text("with") else L.empty).filter(_.nonEmpty))
     }
 
-    private def templateSuffix(value: Template, indent: Int): Doc = {
+    private def templateSuffix(value: Template): Layout = {
       val inherited = value.earlyClause.nonEmpty || value.inits.nonEmpty
       val (header, commented) = if (inherited) {
         (arrowTail(2) {
-          leadingComments(value, indent + 2, lineStart = true) + templateHeader(value, indent + 2)
+          leadingComments(value, lineStart = true) + templateHeader(value)
         }, false)
       } else {
-        val leading = leadingComments(value, indent, lineStart = true)
-        (leading + templateHeader(value, indent), leading.nonEmpty)
+        val leading = leadingComments(value, lineStart = true)
+        (leading + templateHeader(value), leading.nonEmpty)
       }
-      val body = tree(value.body, indent)
-      if (inherited) header + (if (body.isEmpty) Doc.empty else Doc.space + body)
+      val body = tree(value.body)
+      if (inherited) header + (if (body.isEmpty) L.empty else L.space + body)
       else {
-        val contents = Doc.spread(Vector(header, body).filter(_.nonEmpty))
-        if (contents.isEmpty) Doc.empty else (if (commented) hardLine else Doc.space) + contents
+        val contents = L.spread(Vector(header, body).filter(_.nonEmpty))
+        if (contents.isEmpty) L.empty else (if (commented) hardLine else L.space) + contents
       }
     }
 
@@ -275,33 +324,32 @@ private[csf] object Printer {
         name: Term.Name,
         groups: Iterable[Member.ParamClauseGroup],
         result: Option[Type],
-        indent: Int,
-    ): Doc = {
+    ): Layout = {
       val spelling = LeafPrinter.name(name)
-      val nameDoc = spaced(name, indent, (_, _) => Doc.text(spelling))
-      val clauses = ArrayBuffer.empty[Doc]
-      var prefix = Doc.empty
+      val nameDoc = spaced(name, _ => L.text(spelling))
+      val clauses = ArrayBuffer.empty[Layout]
+      var prefix = L.empty
       groups.iterator.foreach { group =>
-        prefix = prefix + leadingComments(group, indent) + tree(group.tparamClause, indent)
+        prefix = prefix + leadingComments(group) + tree(group.tparamClause)
         group.paramClauses.iterator.foreach { parameters =>
-          val leading = leadingComments(parameters, indent)
-          val contents = clause(parameters, parameters.values, "(", ")", indent,
-            parameters.mod.fold(Doc.empty)(mod => tree(mod, indent + 2, lineStart = true)), grouped = false)
+          val leading = leadingComments(parameters)
+          val contents = clause(parameters, parameters.values, "(", ")",
+            parameters.mod.fold(L.empty)(mod => tree(mod, lineStart = true)), grouped = false)
           clauses += prefix + leading + contents
-          prefix = Doc.empty
+          prefix = L.empty
         }
       }
-      var suffix = prefix + result.fold(Doc.empty) { value =>
+      var suffix = prefix + result.fold(L.empty) { value =>
         val colon = if (groups.isEmpty && !spelling.endsWith("`") &&
-          name.value.lastOption.exists(isOperatorPart)) Doc.text(" :") else Doc.char(':')
-        colon + arrowTail(2)(tree(value, indent + 2, lineStart = true))
+          name.value.lastOption.exists(isOperatorPart)) L.text(" :") else L.char(':')
+        colon + arrowTail(2)(tree(value, lineStart = true))
       }
       var index = clauses.length - 1
       while (index >= 0) {
         suffix = (clauses(index) + suffix).grouped
         index -= 1
       }
-      nameDoc + suffix
+      nameDoc + suffix.prio(1)
     }
 
     private def firstCommentLine(before: Int): Option[Int] = {
@@ -310,8 +358,8 @@ private[csf] object Printer {
       } else None
     }
 
-    private def leadingComments(value: Tree, indent: Int, lineStart: Boolean = false): Doc = {
-      if (commentIndex >= commentTokens.length) return Doc.empty
+    private def leadingComments(value: Tree, lineStart: Boolean = false): Layout = {
+      if (commentIndex >= commentTokens.length) return L.empty
       val commentsInsideBraces = value match {
         case _: Pkg.Body | _: Ctor.Block | _: Term.EnumeratorsBlock => true
         case _: Term.ArgClause | _: Type.ArgClause | _: Term.ParamClause | _: Type.ParamClause |
@@ -336,52 +384,52 @@ private[csf] object Printer {
           case term: Term => expression(term)
           case _ => namedRhsStart(value)
         }
-        val leading = comments(start.begOffset, indent, separate = true)
+        val leading = comments(start.begOffset, separate = true)
         if (leading.isEmpty || lineStart) leading else hardLine + leading
-      } else Doc.empty
+      } else L.empty
     }
 
-    private def tree(value: Tree, indent: Int, lineStart: Boolean = false): Doc = {
-      val leading = leadingComments(value, indent, lineStart)
-      val body = syntax(value, indent)
+    private def tree(value: Tree, lineStart: Boolean = false): Layout = {
+      val leading = leadingComments(value, lineStart)
+      val body = syntax(value)
       if (leading.isEmpty) body else leading + body
     }
 
-    private def spaced(value: Tree, indent: Int, emit: (Tree, Int) => Doc = syntax): Doc = {
-      val leading = leadingComments(value, indent, lineStart = true)
-      val body = emit(value, indent)
+    private def spaced(value: Tree, emit: Tree => Layout = syntax): Layout = {
+      val leading = leadingComments(value, lineStart = true)
+      val body = emit(value)
       if (leading.nonEmpty) hardLine + leading + body
-      else if (body.isEmpty) Doc.empty else Doc.space + body
+      else if (body.isEmpty) L.empty else L.space + body
     }
 
-    private def comments(before: Int, indent: Int, separate: Boolean = false): Doc = {
+    private def comments(before: Int, separate: Boolean = false): Layout = {
       val start = commentIndex
-      var result = Doc.empty
+      var result = L.empty
       while (commentIndex < commentTokens.length && commentTokens(commentIndex).end <= before) {
         val comment = commentTokens(commentIndex)
         if (commentIndex > start) {
           result = result + hardLine
         }
-        result = result + verbatim(comment.text, indent)
+        result = result + verbatim(comment.text)
         commentIndex += 1
       }
       if (separate && commentIndex > start) result + hardLine else result
     }
 
-    private def statementGap(previousLine: Int, nextLine: Int, indent: Int, forceBlank: Boolean = false): Doc = {
-      if (forceBlank || nextLine > previousLine + 1) hardLine.nested(-indent) + hardLine
+    private def statementGap(previousLine: Int, nextLine: Int, forceBlank: Boolean = false): Layout = {
+      if (forceBlank || nextLine > previousLine + 1) hardLine + hardLine
       else hardLine
     }
 
-    private def tokenComments(value: Tree, before: Int, indent: Int): Doc = {
-      if (commentIndex < commentTokens.length && value.begOffset < value.endOffset) comments(before, indent)
-      else Doc.empty
+    private def tokenComments(value: Tree, before: Int): Layout = {
+      if (commentIndex < commentTokens.length && value.begOffset < value.endOffset) comments(before)
+      else L.empty
     }
 
     // Multiline token contents are data; structural nesting must not change them.
-    private def verbatim(value: String, indent: Int): Doc = {
-      if (value.indexOf('\n') < 0) Doc.text(value)
-      else Doc.intercalate(hardLine, value.split("\n", -1).iterator.map(Doc.text).toVector).nested(-indent)
+    private def verbatim(value: String): Layout = {
+      hardLineCount += value.count(_ == '\n')
+      L.text(value)
     }
 
     private def hasStripMargin(value: Tree): Boolean = value.parent.exists {
@@ -394,12 +442,12 @@ private[csf] object Printer {
       case _ => false
     }
 
-    private def marginText(value: String): Doc = {
+    private def marginText(value: String): Layout = {
       val lines = value.split("\n", -1).toVector
-      Doc.text(lines.head) + Doc.cat(lines.tail.map { line =>
+      L.text(lines.head) + L.cat(lines.tail.map { line =>
         val content = line.dropWhile(_ <= ' ')
         val normalized = if (content.startsWith("|")) content else "|" + line
-        hardLine + Doc.text(normalized)
+        hardLine + L.text(normalized)
       })
     }
 
@@ -420,10 +468,9 @@ private[csf] object Printer {
     private def statements(
         container: Tree,
         values: Iterable[Tree],
-        indent: Int,
-        emit: (Tree, Int) => Doc = tree(_, _, lineStart = true),
-    ): Doc = {
-      val docs = ArrayBuffer.empty[Doc]
+        emit: Tree => Layout = tree(_, lineStart = true),
+    ): Layout = {
+      val docs = ArrayBuffer.empty[Layout]
       val iterator = values.iterator.buffered
       var previousLine = -1
       var blankBefore = false
@@ -431,20 +478,20 @@ private[csf] object Printer {
         val value = iterator.next()
         val startLine = value.pos.startLine
         val firstLine = firstCommentLine(value.begOffset).getOrElse(startLine)
-        val before = comments(value.begOffset, indent)
+        val before = comments(value.begOffset)
         val hasComments = before.nonEmpty
         // A normalized block footer can become a leading comment on reparse.
         val blankAfterComments = blankBefore && hasComments && firstLine <= previousLine + 1 &&
           startLine > commentTokens(commentIndex - 1).pos.endLine + 1
-        val leading = if (!hasComments) Doc.empty
-        else before + (if (blankAfterComments) hardLine.nested(-indent) + hardLine else hardLine)
+        val leading = if (!hasComments) L.empty
+        else before + (if (blankAfterComments) hardLine + hardLine else hardLine)
         val body = value match {
           case function: Term.FunctionLike if iterator.hasNext && argumentClause(function).nonEmpty =>
-            parenthesized(emit(function, indent + 2))
-          case _ => emit(value, indent)
+            parenthesized(emit(function))
+          case _ => emit(value)
         }
-        val gap = if (previousLine < 0) Doc.empty
-        else statementGap(previousLine, firstLine, indent, forceBlank = blankBefore && !blankAfterComments)
+        val gap = if (previousLine < 0) L.empty
+        else statementGap(previousLine, firstLine, forceBlank = blankBefore && !blankAfterComments)
         if (gap.nonEmpty) docs += gap
         if (leading.nonEmpty) docs += leading
         if (body.nonEmpty) docs += body
@@ -453,12 +500,12 @@ private[csf] object Printer {
         else endLine.max(commentTokens(commentIndex - 1).pos.endLine)
         blankBefore = iterator.hasNext && needsBlankLine(value, iterator.head)
       }
-      val remaining = tokenComments(container, container.endOffset, indent)
-      val gap = if (previousLine < 0) Doc.empty
-      else if (remaining.nonEmpty) hardLine else Doc.empty
+      val remaining = tokenComments(container, container.endOffset)
+      val gap = if (previousLine < 0) L.empty
+      else if (remaining.nonEmpty) hardLine else L.empty
       if (gap.nonEmpty) docs += gap
       if (remaining.nonEmpty) docs += remaining
-      Doc.cat(docs)
+      L.cat(docs)
     }
 
     private def needsBlankLine(previous: Tree, next: Tree): Boolean = next match {
@@ -513,57 +560,56 @@ private[csf] object Printer {
       case _ => false
     }
 
-    private def braces(body: Doc, compactEmpty: Boolean = true): Doc = {
-      if (body.isEmpty && compactEmpty) Doc.text("{}")
-      else if (body.isEmpty) Doc.char('{') + hardLine + Doc.char('}')
-      else Doc.char('{') + (hardLine + body).nested(2) + hardLine + Doc.char('}')
+    private def braces(body: Layout, compactEmpty: Boolean = true): Layout = {
+      if (body.isEmpty && compactEmpty) L.text("{}")
+      else if (body.isEmpty) L.char('{') + hardLine + L.char('}')
+      else L.char('{') + hardContinuation(body) + hardLine + L.char('}')
     }
 
-    private def blockContents(value: Tree, indent: Int): Doc = value match {
+    private def blockContents(value: Tree): Layout = value match {
       case block: Term.Block if !(expression(block) eq block) =>
-        statements(block, block.stats, indent, blockContents)
-      case block: Term.Block => statements(block, block.stats, indent)
-      case _ => tree(value, indent, lineStart = true)
+        statements(block, block.stats, blockContents)
+      case block: Term.Block => statements(block, block.stats)
+      case _ => tree(value, lineStart = true)
     }
 
-    private def requiredBlock(value: Term, indent: Int, compactEmpty: Boolean = true): Doc =
-      braces(blockContents(value, indent + 2), compactEmpty)
+    private def requiredBlock(value: Term, compactEmpty: Boolean = true): Layout =
+      braces(blockContents(value), compactEmpty)
 
     private def clause(
         container: Tree,
         values: Iterable[Tree],
         left: String,
         right: String,
-        indent: Int,
-        prefix: => Doc = Doc.empty,
+        prefix: => Layout = L.empty,
         grouped: Boolean = true,
         forceMultiline: Boolean = false,
-    ): Doc = {
+    ): Layout = {
       val before = hardLineCount
       val beforeComments = commentIndex
       val leading = prefix
-      val docs = ArrayBuffer.empty[Doc]
+      val docs = ArrayBuffer.empty[Layout]
       var firstComment = false
       values.iterator.foreach { value =>
-        val leading = leadingComments(value, indent + 2, lineStart = true)
+        val leading = leadingComments(value, lineStart = true)
         if (docs.isEmpty) firstComment = leading.nonEmpty
-        docs += leading + tree(value, indent + 2, lineStart = true)
+        docs += leading + tree(value, lineStart = true)
       }
-      val remaining = tokenComments(container, container.endOffset, indent + 2)
+      val remaining = tokenComments(container, container.endOffset)
       val multiline = forceMultiline || remaining.nonEmpty || commentIndex != beforeComments ||
         (left == "(" && hardLineCount != before)
-      val separator = if (multiline) Doc.comma + hardLine else commaLine
-      val valuesDoc = Doc.intercalate(separator, docs)
+      val separator = if (multiline) L.comma + hardLine else commaLine
+      val valuesDoc = L.intercalate(separator, docs)
       val body = if (leading.isEmpty) valuesDoc
-      else leading + (if (docs.isEmpty) Doc.empty else if (firstComment) hardLine else Doc.space) + valuesDoc
+      else leading + (if (docs.isEmpty) L.empty else if (firstComment) hardLine else L.space) + valuesDoc
       if (!multiline && left == "(" && right == ")" && docs.isEmpty && leading.isEmpty) emptyParentheses
       else if (!multiline) {
-        if (grouped) body.tightBracketBy(Doc.text(left), Doc.text(right))
-        else Doc.text(left) + (Doc.lineBreak + body).nested(2) + Doc.lineBreak + Doc.text(right)
+        if (grouped) delimited(L.text(left), body, L.text(right))
+        else L.text(left) + (L.lineBreak + body).hardIndent(2) + L.lineBreak + L.text(right)
       }
       else {
-        val contents = Doc.intercalate(hardLine, Vector(body, remaining).filter(_.nonEmpty))
-        Doc.text(left) + (hardLine + contents).nested(2) + hardLine + Doc.text(right)
+        val contents = L.intercalate(hardLine, Vector(body, remaining).filter(_.nonEmpty))
+        L.text(left) + (hardLine + contents).hardIndent(2) + hardLine + L.text(right)
       }
     }
 
@@ -603,7 +649,7 @@ private[csf] object Printer {
       }
     }
 
-    private def inContext(context: TreeSyntacticGroup, value: Tree, indent: Int): Doc = {
+    private def inContext(context: TreeSyntacticGroup, value: Tree): Layout = {
       val canonical = value match {
         case term: Term => expression(term)
         case _ => value
@@ -616,42 +662,42 @@ private[csf] object Printer {
       }
       if (negativeLiteral || TreeSyntacticGroup.groupNeedsParens(context, syntacticGroup(value))) {
         parenthesized {
-          val body = tree(value, indent + 2, lineStart = true)
-          body + parenthesisFooter(value, indent + 2)
+          val body = tree(value, lineStart = true)
+          body + parenthesisFooter(value)
         }
-      } else tree(value, indent)
+      } else tree(value)
     }
 
-    private def parenthesisFooter(value: Tree, indent: Int): Doc = value match {
+    private def parenthesisFooter(value: Tree): Layout = value match {
       case loop: Term.ForYield if commentIndex < commentTokens.length => loop.origin match {
           case parsed: Origin.ParsedPartial =>
             parsed.allInputTokens().findNot(_.isInstanceOf[Token.Trivia], parsed.endTokenIdx, Int.MaxValue) match {
               case Some(close: Token.RightParen) =>
-                firstCommentLine(close.start).fold(Doc.empty) { line =>
-                  val trailing = comments(close.start, indent)
-                  statementGap(value.pos.endLine, line, indent) + trailing
+                firstCommentLine(close.start).fold(L.empty) { line =>
+                  val trailing = comments(close.start)
+                  statementGap(value.pos.endLine, line) + trailing
                 }
-              case _ => Doc.empty
+              case _ => L.empty
             }
-          case _ => Doc.empty
+          case _ => L.empty
         }
-      case _ => Doc.empty
+      case _ => L.empty
     }
 
-    private def atom(value: Tree, indent: Int): Doc = {
+    private def atom(value: Tree): Layout = {
       val context = value match {
         case _: Term => TreeSyntacticGroup.SimpleExpr1
         case _: Type => TreeSyntacticGroup.SimpleTyp
         case _: Pat => TreeSyntacticGroup.SimplePattern
         case _ => TreeSyntacticGroup.SimpleExpr1
       }
-      inContext(context, value, indent)
+      inContext(context, value)
     }
 
-    private def selectQualifier(value: Term, indent: Int): Doc = expression(value) match {
+    private def selectQualifier(value: Term): Layout = expression(value) match {
       case creation: Term.New if creation.init.argClauses.isEmpty =>
-        parenthesized(tree(value, indent + 2))
-      case _ => inContext(TreeSyntacticGroup.SimpleExpr, value, indent)
+        parenthesized(tree(value))
+      case _ => inContext(TreeSyntacticGroup.SimpleExpr, value)
     }
 
     @annotation.tailrec
@@ -667,41 +713,38 @@ private[csf] object Printer {
       case _ => true
     }
 
-    private def chain(value: Term, indent: Int): ExprDoc = chain(chainStructure(value), indent)
+    private def chain(parts: Chain): Layout = chainBody(parts).grouped
 
-    private def chain(parts: Chain, indent: Int): ExprDoc = {
-      val (head, elements) = chainParts(parts, indent)
-      val docs = ArrayBuffer.empty[Doc]
-      var prefix = head
-      var run = Doc.empty
-
-      def finishRun(): Unit = {
-        docs += prefix + run.grouped
-        run = Doc.empty
+    private def chainBody(parts: Chain): Layout = {
+      val (head, elements) = chainParts(parts)
+      val (prefix, tail) = if (!parts.allowDotBreaks) (elements, Vector.empty)
+      else elements.span {
+        case ChainStep.Suffix(_) => true
+        case ChainStep.Select(_, _) => false
       }
-
-      elements.foreach {
-        case ExprDoc(body, None) => run = run + body
-        case ExprDoc(body, Some(tail)) =>
-          finishRun()
-          docs += body
-          prefix = tail
+      val leading = head + L.cat(prefix.iterator.map(_.doc(L.empty)))
+      if (tail.isEmpty) leading
+      else {
+        val commented = tail.exists {
+          case ChainStep.Select(_, Some(_)) => true
+          case _ => false
+        }
+        val edge = if (commented) L.hardLine else L.lineBreak.prio(dotsPrio)
+        val continuation = L.cat(tail.iterator.map(_.doc(edge)))
+        val body = if (commented) continuation.hardIndent(2) else continuation.indent(2).prio(dotsPrio)
+        leading + body
       }
-      finishRun()
-      ExprDoc(docs.head, Option.when(docs.size > 1)(Doc.cat(docs.iterator.drop(1).toVector)))
     }
 
     private def chainStructure(value: Term): Chain = {
       val suffixes = Vector.newBuilder[Term]
       var base = value
-      var selections = 0
       var scanning = true
       while (scanning) {
         base match {
           case block: Term.Block if !(expression(block) eq block) => base = expression(block)
           case select: Term.Select =>
             suffixes += select
-            selections += 1
             base = select.qual
           case call: Term.Apply =>
             suffixes += call
@@ -712,41 +755,36 @@ private[csf] object Printer {
           case _ => scanning = false
         }
       }
-      Chain(base, suffixes.result(), selections >= 2 && expressionChain(value))
+      Chain(base, suffixes.result(), expressionChain(value))
     }
 
-    private def chainParts(parts: Chain, indent: Int): (Doc, Vector[ExprDoc]) = {
-      val Chain(base, suffixes, breakable) = parts
+    private def chainParts(parts: Chain): (Layout, Vector[ChainStep]) = {
+      val Chain(base, suffixes, _) = parts
       val baseDoc = suffixes.lastOption match {
-        case Some(_: Term.Select) => selectQualifier(base, indent)
-        case _ => atom(base, indent)
+        case Some(_: Term.Select) => selectQualifier(base)
+        case _ => atom(base)
       }
-      val elements = Vector.newBuilder[ExprDoc]
-      var tailIndent = 0
+      val elements = Vector.newBuilder[ChainStep]
       var index = suffixes.length - 1
       while (index >= 0) {
         val suffix = suffixes(index)
-        if (breakable && suffix.isInstanceOf[Term.Select]) tailIndent = 2
-        val suffixIndent = indent + tailIndent
         suffix match {
           case select: Term.Select =>
-            val leading = comments(select.name.begOffset, suffixIndent)
-            val name = tree(select.name, suffixIndent)
-            val separator = if (leading.nonEmpty) hardLine + leading + hardLine
-            else if (breakable) Doc.lineBreak else Doc.empty
-            elements += ExprDoc(separator + Doc.char('.') + name).nested(tailIndent)
+            val leading = comments(select.name.begOffset)
+            val name = tree(select.name)
+            elements += ChainStep.Select(name, Option.when(leading.nonEmpty)(hardLine + leading + hardLine))
           case call: Term.Apply =>
-            elements ++= argumentParts(call.argClause, suffixIndent).map(_.nested(tailIndent))
-          case call: Term.ApplyType => elements += ExprDoc(tree(call.targClause, suffixIndent)).nested(tailIndent)
+            elements += ChainStep.Suffix(callArguments(call.argClause).grouped.prio(exprPrio))
+          case call: Term.ApplyType => elements += ChainStep.Suffix(tree(call.targClause))
           case _ => throw FormatError.Unsupported(suffix.productPrefix)
         }
         index -= 1
       }
-      (baseDoc, elements.result())
+      (baseDoc.grouped.prio(receiverPrio), elements.result())
     }
 
-    private def infixOperand(outer: Member.Infix, inner: Tree, indent: Int): Doc = {
-      val leading = leadingComments(inner, indent, lineStart = true)
+    private def infixOperand(outer: Member.Infix, inner: Tree): Layout = {
+      val leading = leadingComments(inner, lineStart = true)
       val canonical = inner match {
         case term: Term => expression(term)
         case _ => inner
@@ -754,75 +792,80 @@ private[csf] object Printer {
       val body = canonical match {
         case infix: Term.ApplyInfix if outer.isInstanceOf[Term.ApplyInfix] =>
           if (TreeSyntacticGroup.opNeedsParens(outer.op, infix.op, outer.lhs eq inner)) {
-            parenthesized(tree(inner, indent + 2))
-          } else tree(inner, indent)
-        case _ => inContext(syntacticGroup(outer), inner, indent)
+            parenthesized(tree(inner))
+          } else tree(inner)
+        case _ => inContext(syntacticGroup(outer), inner)
       }
       leading + body
     }
 
-    private def infix(value: Term.ApplyInfix, indent: Int): Doc = {
-      val work = ArrayBuffer[InfixWork](InfixWork.Visit(value, indent, chained = false))
-      val docs = ArrayBuffer.empty[Doc]
+    private def infix(value: Term.ApplyInfix): InfixPart = {
+      val work = ArrayBuffer[InfixWork](InfixWork.Visit(value))
+      val docs = ArrayBuffer.empty[InfixPart]
+      def push(doc: Layout): Unit = { docs += InfixPart(doc) }
+
       while (work.nonEmpty) work.remove(work.length - 1) match {
-        case InfixWork.Visit(block: Term.Block, indent, chained) if !(expression(block) eq block) =>
-          val leading = leadingComments(block, indent, lineStart = true)
-          work += InfixWork.CloseBlock(block, indent, leading)
-          work += InfixWork.Visit(block.stats.head.asInstanceOf[Term], indent, chained)
-        case InfixWork.Visit(call: Term.ApplyInfix, indent, chained) =>
-          val leading = leadingComments(call, indent, lineStart = true)
-          work += InfixWork.Operator(call, indent, leading, hardLineCount, chained)
-          work += InfixWork.Operand(call, call.lhs, indent)
-        case InfixWork.Visit(other, indent, _) => docs += tree(other, indent, lineStart = true)
-        case InfixWork.Operand(outer, inner, indent) => expression(inner) match {
+        case InfixWork.Visit(block: Term.Block) if !(expression(block) eq block) =>
+          val leading = leadingComments(block, lineStart = true)
+          work += InfixWork.CloseBlock(block, leading)
+          work += InfixWork.Visit(block.stats.head.asInstanceOf[Term])
+        case InfixWork.Visit(call: Term.ApplyInfix) =>
+          val leading = leadingComments(call, lineStart = true)
+          work += InfixWork.Operator(call, leading, hardLineCount)
+          work += InfixWork.Operand(call, call.lhs)
+        case InfixWork.Visit(other) => push(tree(other, lineStart = true))
+        case InfixWork.Operand(outer, inner) => expression(inner) match {
           case call: Term.ApplyInfix =>
             val parens = TreeSyntacticGroup.opNeedsParens(outer.op, call.op, outer.lhs eq inner)
             if (parens) work += InfixWork.CloseParens(hardLineCount)
-            val chained = !parens && (outer.lhs ne inner) && outer.op.value == "*:" && call.op.value == "*:"
-            work += InfixWork.Visit(inner, if (parens) indent + 2 else indent, chained)
-          case _ => docs += infixOperand(outer, inner, indent)
+            else if (outer.op.precedence != call.op.precedence) work += InfixWork.CloseGroup
+            work += InfixWork.Visit(inner)
+          case _ => push(infixOperand(outer, inner))
         }
-        case InfixWork.Operator(call, indent, leading, before, chained) =>
+        case InfixWork.Operator(call, leading, before) =>
           val lhs = docs.remove(docs.length - 1)
-          val op = spaced(call.op, indent)
-          val types = if (call.targClause.values.isEmpty) Doc.empty else tree(call.targClause, indent)
+          val op = spaced(call.op)
+          val types = if (call.targClause.values.isEmpty) L.empty else tree(call.targClause)
           val attached = bracedCall(call.argClause)
-          work += InfixWork.Finish(leading, before, commentIndex, lhs, op, types, chained, call.op.value == "*:", attached)
-          val rhsIndent = if (chained || attached) indent else indent + 2
+          work += InfixWork.Finish(leading, before, commentIndex, lhs, call.op, op + types, attached)
           call.argClause.values match {
-            case _ if attached => docs += tree(call.argClause, rhsIndent)
+            case _ if attached => push(tree(call.argClause))
             case single :: Nil if expression(single).isInstanceOf[Lit.Unit | Term.Tuple] =>
-              docs += tree(call.argClause, rhsIndent)
+              push(tree(call.argClause))
             case single :: Nil if parenthesizedInfixArgument(call.argClause, single) &&
                 expression(single).isInstanceOf[Term.ApplyInfix] =>
-              work += InfixWork.CloseArgument(call.argClause, rhsIndent + 2, hardLineCount)
-              work += InfixWork.Visit(single, rhsIndent + 2, chained = false)
+              work += InfixWork.CloseArgument(call.argClause, hardLineCount)
+              work += InfixWork.Visit(single)
             case single :: Nil if call.argClause.mod.isEmpty && !parenthesizedInfixArgument(call.argClause, single) =>
-              work += InfixWork.Operand(call, single, rhsIndent)
-            case _ => docs += tree(call.argClause, rhsIndent)
+              work += InfixWork.Operand(call, single)
+            case _ => push(tree(call.argClause))
           }
-        case InfixWork.Finish(leading, before, beforeComments, lhs, op, types, chained, chainOperator, attached) =>
+        case InfixWork.Finish(leading, before, beforeComments, lhs, name, operator, attached) =>
           val rhs = docs.remove(docs.length - 1)
-          val multiline = hardLineCount != before
-          val separator = if (attached) Doc.empty
-          else if (commentIndex != beforeComments) hardLine
-          else if (multiline && !chainOperator) Doc.lineOrSpace else Doc.line
-          val tail = separator + rhs
-          val result = lhs + op + types + (if (chained || attached) tail else tail.nested(2))
-          val body = if (multiline || chained) result else result.grouped
-          docs += (if (leading.isEmpty) body else leading + body)
-        case InfixWork.CloseBlock(block, indent, leading) =>
+          if (attached) push(leading + lhs.doc + operator + rhs.doc)
+          else {
+            val commented = commentIndex != beforeComments
+            if (commented) hardLineCount += 1
+            val multiline = lhs.multiline || rhs.multiline || commented ||
+              (name.value == "*:" && hardLineCount != before)
+            docs += InfixPart(leading + lhs.first, (lhs.rest :+ InfixStep(operator, rhs.first)) ++ rhs.rest,
+              multiline)
+          }
+        case InfixWork.CloseBlock(block, leading) =>
           val contents = docs.remove(docs.length - 1)
-          val body = statements(block, block.stats, indent, (_, _) => contents)
-          docs += (if (leading.isEmpty) body else leading + body)
+          val footer = tokenComments(block, block.endOffset)
+          val suffix = if (footer.isEmpty) L.empty else hardLine + footer
+          docs += contents.surround(leading, suffix)
+        case InfixWork.CloseGroup =>
+          push(docs.remove(docs.length - 1).doc)
         case InfixWork.CloseParens(before) =>
-          val contents = docs.remove(docs.length - 1)
-          docs += parenthesized(contents, hardLineCount != before)
-        case InfixWork.CloseArgument(value, indent, before) =>
-          val contents = docs.remove(docs.length - 1)
-          val footer = tokenComments(value, value.endOffset, indent)
+          val contents = docs.remove(docs.length - 1).doc
+          push(parenthesized(contents, hardLineCount != before))
+        case InfixWork.CloseArgument(value, before) =>
+          val contents = docs.remove(docs.length - 1).doc
+          val footer = tokenComments(value, value.endOffset)
           val body = if (footer.isEmpty) contents else contents + hardLine + footer
-          docs += parenthesized(body, hardLineCount != before)
+          push(parenthesized(body, hardLineCount != before))
       }
       docs.head
     }
@@ -875,56 +918,84 @@ private[csf] object Printer {
         case _ => false
       }
 
-    private def bracedArgumentSpace(argument: Term): Doc = argument match {
-      case Term.Block(List(_: Term.FunctionLike | _: Term.AnonymousFunction)) => Doc.empty
-      case _: Term.PartialFunction => Doc.empty
-      case _ => Doc.space
+    private def bracedArgumentSpace(argument: Term): Layout = argument match {
+      case Term.Block(List(_: Term.FunctionLike | _: Term.AnonymousFunction)) => L.empty
+      case _: Term.PartialFunction => L.empty
+      case _ => L.space
     }
 
-    private def argumentParts(arguments: Term.ArgClause, indent: Int): Vector[ExprDoc] = {
+    private def callArguments(arguments: Term.ArgClause): Layout = {
       if (bracedCall(arguments)) {
         val argument = arguments.values.head
-        val (head, body) = argument match {
+        val beforeLines = hardLineCount
+        val beforeComments = commentIndex
+        val (head, body, expressionBody) = argument match {
           case Term.Block(List(function: (Term.FunctionTerm | Term.PolyFunction))) =>
-            val header = bracedArrowHead(lambdaHeader(function, indent + 2))
-            (header, lambdaStatements(function, function.body, indent + 2))
+            val header = bracedArrowHead(lambdaHeader(function))
+            (header, lambdaStatements(function, function.body), Some(function.body))
           case Term.Block(List(function: Term.AnonymousFunction)) =>
-            (Doc.char('{'), lambdaStatements(function, function.body, indent + 2))
+            (L.char('{'), lambdaStatements(function, function.body), Some(function.body))
           case block: Term.Block =>
-            (Doc.char('{'), statements(block, block.stats, indent + 2))
+            (L.char('{'), statements(block, block.stats), None)
           case function: Term.PartialFunction => inlineArgumentCase(function) match {
             case Some(branch) =>
-              val header = bracedArrowHead(caseHeader(branch, indent + 2) + arrowSuffix)
-              (header, caseContents(branch, indent + 2))
-            case None => (Doc.char('{'), statements(function, function.cases, indent + 2))
+              val header = bracedArrowHead(caseHeader(branch) + arrowSuffix)
+              (header, caseContents(branch), Some(branch.body))
+            case None => (L.char('{'), statements(function, function.cases), None)
           }
           case _ => throw FormatError.Unsupported(argument.productPrefix)
         }
-        val footer = tokenComments(arguments, arguments.endOffset, indent + 2)
-        val contents = if (footer.isEmpty) body else if (body.isEmpty) footer else body + hardLine + footer
-        val block = if (contents.isEmpty) Doc.empty else (hardLine + contents).nested(2)
-        Vector(ExprDoc(bracedArgumentSpace(argument) + head), ExprDoc(block, Some(hardLine + Doc.char('}'))))
-      } else if (arguments.values.isEmpty && arguments.mod.isEmpty && firstCommentLine(arguments.endOffset).isEmpty) {
-        Vector(ExprDoc(emptyParentheses))
-      } else {
-        val block = clause(arguments, arguments.values, "(", "", indent,
-          arguments.mod.fold(Doc.empty)(mod => tree(mod, indent + 2, lineStart = true)))
-        Vector(ExprDoc(block, Some(Doc.char(')'))))
+        val footer = tokenComments(arguments, arguments.endOffset)
+        val opener = bracedArgumentSpace(argument) + head
+        val compact = body.nonEmpty && hardLineCount == beforeLines && commentIndex == beforeComments &&
+          expressionBody.exists(value => !expression(value).isInstanceOf[Term.Block])
+        if (compact) {
+          delimited(opener, body.grouped, L.char('}'), L.line)
+        } else {
+          val contents = if (footer.isEmpty) body else if (body.isEmpty) footer else body + hardLine + footer
+          val block = if (contents.isEmpty) L.empty else (hardLine + contents).hardIndent(2)
+          opener + block + hardLine + L.char('}')
+        }
+      } else arguments.values match {
+        case (function: (Term.FunctionTerm | Term.PolyFunction)) :: Nil
+            if firstCommentLine(arguments.endOffset).isEmpty =>
+          parenthesizedLambda(arguments, function)
+        case Nil if arguments.mod.isEmpty && firstCommentLine(arguments.endOffset).isEmpty => emptyParentheses
+        case _ => clause(arguments, arguments.values, "(", ")",
+          arguments.mod.fold(L.empty)(mod => tree(mod, lineStart = true)))
       }
+    }
+
+    private def parenthesizedLambda(arguments: Term.ArgClause, function: Term.FunctionTerm | Term.PolyFunction): Layout = {
+      val openerPrio = 0
+      val arrowPrio = 1
+      val before = hardLineCount
+      val modifier = arguments.mod.fold(L.empty)(mod => tree(mod, lineStart = true) + L.space)
+      val header = modifier + lambdaHeader(function).grouped
+      val beforeBody = hardLineCount
+      val body = lambdaBody(function).grouped
+      val tail = if (body.isEmpty) L.empty
+      else if (hardLineCount != beforeBody) hardContinuation(body)
+      else continuation(body, arrowPrio)
+      val close = if (hardLineCount != before) hardLine
+      else if (tail.isEmpty) L.lineBreak.prio(openerPrio)
+      else L.lineBreakOn(openerPrio, arrowPrio)
+      val contents = (L.lineBreak.prio(openerPrio) + header + tail).indent(2).prio(openerPrio)
+      (L.char('(') + contents + close + L.char(')')).grouped
     }
 
     private def parenthesizedInfixArgument(arguments: Term.ArgClause, value: Term): Boolean =
       arguments.begOffset < value.begOffset && openingToken(arguments).exists(_.isInstanceOf[Token.LeftParen])
 
-    private def renderArgumentBlock(block: Term.Block, indent: Int): Doc = block.stats match {
-      case (function: (Term.FunctionLike | Term.AnonymousFunction)) :: Nil => tree(function, indent)
+    private def renderArgumentBlock(block: Term.Block): Layout = block.stats match {
+      case (function: (Term.FunctionLike | Term.AnonymousFunction)) :: Nil => tree(function)
       case (_: Term) :: Nil if argumentClause(block, throughLambda = false).isEmpty =>
         val before = hardLineCount
         val beforeComments = commentIndex
-        val contents = statements(block, block.stats, indent + 2)
+        val contents = statements(block, block.stats)
         if (hardLineCount != before || commentIndex != beforeComments) braces(contents)
-        else contents.bracketBy(Doc.char('{'), Doc.char('}'))
-      case _ => braces(statements(block, block.stats, indent + 2))
+        else delimited(L.char('{'), contents, L.char('}'), L.line)
+      case _ => braces(statements(block, block.stats))
     }
 
     private def packageNeedsBraces(pkg: Pkg): Boolean = {
@@ -938,29 +1009,28 @@ private[csf] object Printer {
       !solePackage(pkg)
     }
 
-    private def lambda(function: Term.FunctionTerm, indent: Int): Doc = {
+    private def lambda(function: Term.FunctionTerm): Layout = {
       val braced = bracedLambda(function)
-      val headerIndent = if (braced) indent + 2 else indent
-      arrowBody(lambdaHeader(function, headerIndent), braced) {
-        if (braced) lambdaStatements(function, function.body, indent + 2)
-        else lambdaBody(function, indent + 2)
+      arrowBody(lambdaHeader(function), braced) {
+        if (braced) lambdaStatements(function, function.body)
+        else lambdaBody(function)
       }
     }
 
-    private def lambdaHeader(value: Term.FunctionTerm | Term.PolyFunction, indent: Int): Doc = value match {
+    private def lambdaHeader(value: Term.FunctionTerm | Term.PolyFunction): Layout = value match {
       case function: Term.FunctionTerm =>
         val parameters = if (function.paramClause.values.lengthCompare(1) == 0) {
           val parameter = function.paramClause.values.head
-          if (function.paramClause.mod.isEmpty && parameter.decltpe.isEmpty) tree(parameter, indent, lineStart = true)
+          if (function.paramClause.mod.isEmpty && parameter.decltpe.isEmpty) tree(parameter, lineStart = true)
           else if (function.paramClause.mod.exists(_.isInstanceOf[Mod.Implicit])) {
-            val keyword = function.paramClause.mod.map(tree(_, indent, lineStart = true)).getOrElse(Doc.empty)
-            keyword + spaced(parameter, indent)
-          } else tree(function.paramClause, indent, lineStart = true)
-        } else tree(function.paramClause, indent, lineStart = true)
+            val keyword = function.paramClause.mod.map(tree(_, lineStart = true)).getOrElse(L.empty)
+            keyword + spaced(parameter)
+          } else tree(function.paramClause, lineStart = true)
+        } else tree(function.paramClause, lineStart = true)
         val arrow = if (function.isInstanceOf[Term.ContextFunction]) " ?=>" else " =>"
-        parameters + Doc.text(arrow)
+        parameters + L.text(arrow)
       case function: Term.PolyFunction =>
-        tree(function.tparamClause, indent, lineStart = true) + arrowSuffix
+        tree(function.tparamClause, lineStart = true) + arrowSuffix
     }
 
     @annotation.tailrec
@@ -970,10 +1040,10 @@ private[csf] object Printer {
       case _ => false
     }
 
-    private def lambdaBody(function: Term.FunctionLike, indent: Int): Doc = function.body match {
+    private def lambdaBody(function: Term.FunctionLike): Layout = function.body match {
       case block: Term.Block if !argumentBlock(block) && insideArgumentBraces(function) =>
-        blockContents(block, indent)
-      case body => tree(body, indent, lineStart = true)
+        blockContents(block)
+      case body => tree(body, lineStart = true)
     }
 
     @annotation.tailrec
@@ -983,28 +1053,28 @@ private[csf] object Printer {
       case _ => value
     }
 
-    private def lambdaStatements(function: Term, body: Term, indent: Int): Doc = {
+    private def lambdaStatements(function: Term, body: Term): Layout = {
       val values = body match {
         case block: Term.Block if block.stats.isEmpty && !argumentBlock(block) => Vector.empty
         case _ => Vector(body)
       }
-      statements(lambdaContainer(function), values, indent, (value, depth) => value match {
-        case block: Term.Block if argumentBlock(block) => tree(block, depth, lineStart = true)
-        case _ if function.isInstanceOf[Term.PolyFunction] => tree(value, depth, lineStart = true)
-        case _ => blockContents(value, depth)
+      statements(lambdaContainer(function), values, value => value match {
+        case block: Term.Block if argumentBlock(block) => tree(block, lineStart = true)
+        case _ if function.isInstanceOf[Term.PolyFunction] => tree(value, lineStart = true)
+        case _ => blockContents(value)
       })
     }
 
-    private def caseHeader(branch: Case, indent: Int): Doc = {
-      val pattern = spaced(branch.pat, indent)
+    private def caseHeader(branch: Case): Layout = {
+      val pattern = spaced(branch.pat)
       val condition = branch.cond.map(value =>
-        spaced(value, indent, (tree, depth) => inContext(TreeSyntacticGroup.PostfixExpr, tree, depth)))
-      val guard = condition.fold(Doc.empty)(doc => Doc.text(" if") + doc)
-      Doc.text("case") + pattern + guard
+        spaced(value, tree => inContext(TreeSyntacticGroup.PostfixExpr, tree)))
+      val guard = condition.fold(L.empty)(doc => L.text(" if") + doc)
+      L.text("case") + pattern + guard
     }
 
-    private def caseContents(branch: Case, indent: Int): Doc = {
-      val body = tree(branch.body, indent, lineStart = true)
+    private def caseContents(branch: Case): Layout = {
+      val body = tree(branch.body, lineStart = true)
       val argument = branch.parent.collect {
         case function: Term.PartialFunction if function.cases.lengthCompare(1) == 0 &&
             argumentClause(function).nonEmpty => function
@@ -1018,8 +1088,8 @@ private[csf] object Printer {
               while (end < commentTokens.length && commentTokens(end).end <= endOffset) end += 1
               if (end == commentIndex) body
               else {
-                val trailing = comments(commentTokens(end - 1).end, indent)
-                val gap = if (body.isEmpty) Doc.empty else hardLine
+                val trailing = comments(commentTokens(end - 1).end)
+                val gap = if (body.isEmpty) L.empty else hardLine
                 body + gap + trailing
               }
             case _ => body
@@ -1034,9 +1104,9 @@ private[csf] object Printer {
       case _ => None
     }
 
-    private def caseArgument(branch: Case, indent: Int): Doc =
-      arrowBody(caseHeader(branch, indent + 2) + arrowSuffix, braced = true) {
-        caseContents(branch, indent + 2)
+    private def caseArgument(branch: Case): Layout =
+      arrowBody(caseHeader(branch) + arrowSuffix, braced = true) {
+        caseContents(branch)
       }
 
     @annotation.tailrec
@@ -1056,15 +1126,15 @@ private[csf] object Printer {
         case _ => false
       }
 
-    private def elseBody(value: Term, indent: Int): Doc = expression(value) match {
-      case conditional: Term.If if !blockHasFooter(value, conditional) => tree(value, indent)
-      case _ => requiredBlock(value, indent)
+    private def elseBody(value: Term): Layout = expression(value) match {
+      case conditional: Term.If if !blockHasFooter(value, conditional) => tree(value)
+      case _ => requiredBlock(value)
     }
 
-    private def modifiers(values: Iterable[Mod], indent: Int, suffix: Doc = Doc.space): Doc = {
+    private def modifiers(values: Iterable[Mod], suffix: Layout = L.space): Layout = {
       val iterator = values.iterator
-      if (!iterator.hasNext) Doc.empty
-      else tree(iterator.next(), indent) + Doc.cat(iterator.map(spaced(_, indent)).toVector) + suffix
+      if (!iterator.hasNext) L.empty
+      else tree(iterator.next()) + L.cat(iterator.map(spaced(_)).toVector) + suffix
     }
 
     private def givenUsesArrows(groups: Iterable[Member.ParamClauseGroup]): Boolean = {
@@ -1077,520 +1147,527 @@ private[csf] object Printer {
     }
 
     private def givenSignature(mods: Iterable[Mod], name: Name, groups: Iterable[Member.ParamClauseGroup],
-        result: Tree, indent: Int): Doc = {
-      val prefix = modifiers(mods, indent, Doc.empty)
+        result: Tree): Layout = {
+      val prefix = modifiers(mods, L.empty)
       val first = if (name.value.nonEmpty) name else groups.headOption.getOrElse(result match {
         case template: Template => template.inits.headOption.getOrElse(template)
         case _ => result
       })
-      val leading = comments(first.begOffset, indent, separate = true)
-      val label = tree(name, indent)
+      val leading = comments(first.begOffset, separate = true)
+      val label = tree(name)
       val arrows = givenUsesArrows(groups)
       val parameters = if (arrows) {
         val docs = groups.iterator.map { group =>
-          val types = tree(group.tparamClause, indent)
+          val types = tree(group.tparamClause)
           val terms = group.paramClauses.iterator.map { parameters =>
-            clause(parameters, parameters.values, "(", ")", indent)
+            clause(parameters, parameters.values, "(", ")")
           }.toVector
-          Doc.intercalate(functionArrow, (types +: terms).filter(_.nonEmpty))
+          L.intercalate(functionArrow, (types +: terms).filter(_.nonEmpty))
         }.toVector
-        Doc.intercalate(functionArrow, docs) + Doc.text(" =>")
-      } else Doc.cat(groups.iterator.map(tree(_, indent)).toVector)
+        L.intercalate(functionArrow, docs) + L.text(" =>")
+      } else L.cat(groups.iterator.map(tree(_)).toVector)
       val signature = label + parameters
-      val header = if (arrows) (if (label.isEmpty) Doc.empty else label + Doc.text(": ")) + parameters
-      else signature + (if (signature.isEmpty) Doc.empty else Doc.char(':'))
-      val body = spaced(result, indent, (value, depth) => value match {
+      val header = if (arrows) (if (label.isEmpty) L.empty else label + L.text(": ")) + parameters
+      else signature + (if (signature.isEmpty) L.empty else L.char(':'))
+      val body = spaced(result, value => value match {
         case _: Type.TypedParam | _: Type.FunctionLikeType | _: Type.ApplyInfix |
             _: Type.Refine | _: Type.Match | _: Type.Lambda | _: Type.PolyFunction =>
-          parenthesized(tree(value, depth + 2, lineStart = true))
-        case _ => syntax(value, depth)
+          parenthesized(tree(value, lineStart = true))
+        case _ => syntax(value)
       })
-      prefix + (if (prefix.isEmpty) Doc.empty else if (leading.nonEmpty) hardLine else Doc.space) +
-        leading + Doc.text("given") + (if (header.isEmpty) Doc.empty else Doc.space + header) + body
+      prefix + (if (prefix.isEmpty) L.empty else if (leading.nonEmpty) hardLine else L.space) +
+        leading + L.text("given") + (if (header.isEmpty) L.empty else L.space + header) + body
     }
 
-    private def interpolationArgument(value: Tree, indent: Int): Doc = {
+    private def interpolationArgument(value: Tree): Layout = {
       val before = hardLineCount
       val beforeComments = commentIndex
       val contents = value match {
-        case block: Term.Block => statements(block, block.stats, indent + 2)
-        case _ => tree(value, indent + 2)
+        case block: Term.Block => statements(block, block.stats)
+        case _ => tree(value)
       }
       val trailingLineComment = commentIndex > beforeComments &&
         commentTokens(commentIndex - 1).text.startsWith("//")
       if (hardLineCount != before || trailingLineComment) braces(contents)
-      else contents.tightBracketBy(Doc.char('{'), Doc.char('}'))
+      else delimited(L.char('{'), contents, L.char('}'))
     }
 
-    private def literalParts(parts: Iterable[Lit], arguments: Iterable[Tree], indent: Int, interpolated: Boolean,
-        stripMargin: Boolean = false): Doc = {
+    private def literalParts(parts: Iterable[Lit], arguments: Iterable[Tree], interpolated: Boolean,
+        stripMargin: Boolean = false): Layout = {
       val expressions = arguments.iterator.map { argument =>
-        if (interpolated) interpolationArgument(argument, indent)
+        if (interpolated) interpolationArgument(argument)
         else argument match {
-          case term: Term => requiredBlock(term, indent)
-          case pattern => braces(tree(pattern, indent + 2))
+          case term: Term => requiredBlock(term)
+          case pattern => braces(tree(pattern))
         }
       }.toVector
-      val docs = ArrayBuffer.empty[Doc]
+      val docs = ArrayBuffer.empty[Layout]
       val iterator = parts.iterator
       var index = 0
       while (iterator.hasNext) {
         val text = iterator.next().value.toString
         val escaped = if (interpolated) text.replace("$", "$$") else text
         val splice = if (index < expressions.length) {
-          (if (interpolated) Doc.char('$') else Doc.empty) + expressions(index)
-        } else Doc.empty
-        docs += (if (stripMargin) marginText(escaped) else verbatim(escaped, indent)) + splice
+          (if (interpolated) L.char('$') else L.empty) + expressions(index)
+        } else L.empty
+        docs += (if (stripMargin) marginText(escaped) else verbatim(escaped)) + splice
         index += 1
       }
-      Doc.cat(docs)
+      L.cat(docs)
     }
 
-    private def syntax(value: Tree, indent: Int): Doc = value match {
-      case _: Term.Anonymous | _: Type.AnonymousName => Doc.empty
-      case name: Name => Doc.text(LeafPrinter.name(name))
+    private def syntax(value: Tree): Layout = value match {
+      case _: Term.Anonymous | _: Type.AnonymousName => L.empty
+      case name: Name => L.text(LeafPrinter.name(name))
       case literal: Lit =>
         val text = LeafPrinter.literal(literal)
         if (text.startsWith("\"\"\"") && hasStripMargin(literal)) {
-          marginText(text).hang(if (text.startsWith("\"\"\"|")) 3 else 2)
-        } else verbatim(text, indent)
-      case _: Term => termSyntax(value, indent)
-      case _: Type => typeSyntax(value, indent)
-      case _: Pat => patternSyntax(value, indent)
-      case _ => compoundSyntax(value, indent)
+          marginText(text).hardIndent(if (text.startsWith("\"\"\"|")) 3 else 2).aligned
+        } else verbatim(text)
+      case _: Term => termSyntax(value)
+      case _: Type => typeSyntax(value)
+      case _: Pat => patternSyntax(value)
+      case _ => compoundSyntax(value)
     }
 
-    private def termSyntax(value: Tree, indent: Int): Doc = value match {
-      case block: Term.Block if argumentBlock(block) => renderArgumentBlock(block, indent)
+    private def termSyntax(value: Tree): Layout = value match {
+      case block: Term.Block if argumentBlock(block) => renderArgumentBlock(block)
       case block: Term.Block if bracedLambda(expression(block)) &&
           expression(block).isInstanceOf[Term.AnonymousFunction | Term.FunctionTerm | Term.PolyFunction |
-            Term.PartialFunction] => tree(expression(block), indent)
+            Term.PartialFunction] => tree(expression(block))
       case block: Term.Block if !(expression(block) eq block) =>
-        statements(block, block.stats, indent, (value, depth) => tree(value, depth, lineStart = true))
-      case block: Term.Block if caseBodyBlock(block) => statements(block, block.stats, indent)
-      case block: Term.Block => braces(statements(block, block.stats, indent + 2))
-      case call: (Term.Apply | Term.ApplyType | Term.Select) => chain(call, indent).doc
-      case call: Term.ApplyInfix => infix(call, indent)
+        statements(block, block.stats)
+      case block: Term.Block if caseBodyBlock(block) => statements(block, block.stats)
+      case block: Term.Block => braces(statements(block, block.stats))
+      case call: (Term.Apply | Term.ApplyType | Term.Select) => chain(chainStructure(call))
+      case call: Term.ApplyInfix => infix(call).doc
       case unary: Term.ApplyUnary => {
-        val op = tree(unary.op, indent)
-        val leading = leadingComments(unary.arg, indent + 2, lineStart = true)
-        val argument = if (leading.isEmpty) inContext(TreeSyntacticGroup.SimpleExpr, unary.arg, indent)
-        else parenthesized(leading + tree(unary.arg, indent + 2, lineStart = true), multiline = true)
+        val op = tree(unary.op)
+        val leading = leadingComments(unary.arg, lineStart = true)
+        val argument = if (leading.isEmpty) inContext(TreeSyntacticGroup.SimpleExpr, unary.arg)
+        else parenthesized(leading + tree(unary.arg, lineStart = true), multiline = true)
         op + argument
       }
-      case function: Term.Function => lambda(function, indent)
-      case tuple: Term.Tuple => clause(tuple, tuple.args, "(", ")", indent)
+      case function: Term.Function => lambda(function)
+      case tuple: Term.Tuple => clause(tuple, tuple.args, "(", ")")
       case assignment: Term.Assign => {
-        val lhs = tree(assignment.lhs, indent)
-        val rhs = assignmentBody(assignment.rhs, indent)
+        val lhs = tree(assignment.lhs)
+        val named = assignment.lhs.isInstanceOf[Term.Name] && assignment.parent.exists(_.isInstanceOf[Term.ArgClause])
+        val rhs = assignmentBody(assignment.rhs, callEqualsPrio = if (named) namedArgEqualsPrio else equalsPrio)
         lhs + rhs
       }
       case returning: Term.Return =>
         if (returning.expr.isInstanceOf[Lit.Unit] && returning.expr.begOffset == returning.expr.endOffset) {
-          Doc.text("return")
+          L.text("return")
         } else {
-          val leading = leadingComments(returning.expr, indent + 2, lineStart = true)
-          if (leading.isEmpty) Doc.text("return") + spaced(returning.expr, indent)
-          else Doc.text("return ") + parenthesized(
-            leading + tree(returning.expr, indent + 2, lineStart = true), multiline = true)
+          val leading = leadingComments(returning.expr, lineStart = true)
+          if (leading.isEmpty) L.text("return") + spaced(returning.expr)
+          else L.text("return ") + parenthesized(
+            leading + tree(returning.expr, lineStart = true), multiline = true)
         }
-      case throwing: Term.Throw => Doc.text("throw") + spaced(throwing.expr, indent)
+      case throwing: Term.Throw => L.text("throw") + spaced(throwing.expr)
       case ascribed: Term.Ascribe => {
-        val expression = inContext(TreeSyntacticGroup.PostfixExpr, ascribed.expr, indent)
-        val tpe = spaced(ascribed.tpe, indent)
-        expression + Doc.char(':') + tpe
+        val expression = inContext(TreeSyntacticGroup.PostfixExpr, ascribed.expr)
+        val tpe = spaced(ascribed.tpe)
+        expression + L.char(':') + tpe
       }
       case annotated: Term.Annotate => {
-        val expression = inContext(TreeSyntacticGroup.PostfixExpr, annotated.expr, indent)
-        val annotations = annotated.annots.iterator.map(spaced(_, indent)).toVector
-        expression + Doc.char(':') + Doc.cat(annotations)
+        val expression = inContext(TreeSyntacticGroup.PostfixExpr, annotated.expr)
+        val annotations = annotated.annots.iterator.map(spaced(_)).toVector
+        expression + L.char(':') + L.cat(annotations)
       }
       case anonymous: Term.AnonymousFunction if bracedLambda(anonymous) => {
         val before = hardLineCount
         val beforeComments = commentIndex
-        val body = lambdaStatements(anonymous, anonymous.body, indent + 2)
+        val body = lambdaStatements(anonymous, anonymous.body)
         val multiline = hardLineCount != before ||
           (commentIndex > beforeComments && commentTokens(commentIndex - 1).text.startsWith("//"))
         if (multiline) braces(body)
-        else body.bracketBy(Doc.char('{'), Doc.char('}'))
+        else delimited(L.char('{'), body, L.char('}'), L.line)
       }
-      case anonymous: Term.AnonymousFunction => tree(anonymous.body, indent)
-      case function: Term.ContextFunction => lambda(function, indent)
+      case anonymous: Term.AnonymousFunction => tree(anonymous.body)
+      case function: Term.ContextFunction => lambda(function)
       case lambda: Term.PolyFunction => {
         val braced = bracedLambda(lambda)
-        arrowBody(lambdaHeader(lambda, if (braced) indent + 2 else indent), braced) {
-          if (braced) lambdaStatements(lambda, lambda.body, indent + 2)
-          else lambdaBody(lambda, indent + 2)
+        arrowBody(lambdaHeader(lambda), braced) {
+          if (braced) lambdaStatements(lambda, lambda.body)
+          else lambdaBody(lambda)
         }
       }
       case function: Term.PartialFunction =>
-        inlineArgumentCase(function).fold(braces(statements(function, function.cases, indent + 2)))(caseArgument(_, indent))
+        inlineArgumentCase(function).fold(braces(statements(function, function.cases)))(caseArgument(_))
       case loop: Term.For => {
-        val enumerators = tree(loop.enumsBlock, indent)
-        val body = requiredBlock(loop.body, indent)
-        Doc.text("for ") + enumerators + Doc.space + body
+        val enumerators = tree(loop.enumsBlock)
+        val body = requiredBlock(loop.body)
+        L.text("for ") + enumerators + L.space + body
       }
       case loop: Term.ForYield => {
-        val enumerators = tree(loop.enumsBlock, indent)
-        val body = if (blockHasFooter(loop.body, expression(loop.body))) {
-          Doc.space + requiredBlock(loop.body, indent)
-        } else spaced(loop.body, indent, (value, depth) => inContext(TreeSyntacticGroup.Expr, value, depth))
-        Doc.text("for ") + enumerators + Doc.text(" yield") + body
+        val enumerators = tree(loop.enumsBlock)
+        val canonical = expression(loop.body)
+        val body = if (canonical.isInstanceOf[Term.Block] || blockHasFooter(loop.body, canonical)) {
+          L.space + requiredBlock(loop.body)
+        } else {
+          val leading = leadingComments(loop.body, lineStart = true)
+          val expr = inContext(TreeSyntacticGroup.Expr, loop.body)
+          if (leading.nonEmpty) hardContinuation(leading + expr)
+          else continuation(expr).grouped
+        }
+        L.text("for ") + enumerators + L.text(" yield") + body
       }
-      case creation: Term.New => Doc.text("new") + spaced(creation.init, indent)
-      case creation: Term.NewAnonymous => Doc.text("new") + spaced(creation.templ, indent)
+      case creation: Term.New => L.text("new") + spaced(creation.init)
+      case creation: Term.NewAnonymous => L.text("new") + spaced(creation.templ)
       case self: Term.This => {
-        val qualifier = tree(self.qual, indent)
-        (if (qualifier.isEmpty) Doc.empty else qualifier + Doc.char('.')) + Doc.text("this")
+        val qualifier = tree(self.qual)
+        (if (qualifier.isEmpty) L.empty else qualifier + L.char('.')) + L.text("this")
       }
       case parent: Term.Super => {
-        val qualifier = tree(parent.thisp, indent)
-        val mixin = tree(parent.superp, indent)
-        (if (qualifier.isEmpty) Doc.empty else qualifier + Doc.char('.')) +
-        Doc.text("super") + (if (mixin.isEmpty) Doc.empty else Doc.char('[') + mixin + Doc.char(']'))
+        val qualifier = tree(parent.thisp)
+        val mixin = tree(parent.superp)
+        (if (qualifier.isEmpty) L.empty else qualifier + L.char('.')) +
+        L.text("super") + (if (mixin.isEmpty) L.empty else L.char('[') + mixin + L.char(']'))
       }
-      case _: Term.Placeholder => Doc.char('_')
-      case repeated: Term.Repeated => atom(repeated.expr, indent) + Doc.char('*')
-      case eta: Term.Eta => atom(eta.expr, indent) + Doc.text(" _")
+      case _: Term.Placeholder => L.char('_')
+      case repeated: Term.Repeated => atom(repeated.expr) + L.char('*')
+      case eta: Term.Eta => atom(eta.expr) + L.text(" _")
       case loop: Term.While => {
-        val condition = controlCondition(loop.expr, "do", indent)
-        val body = requiredBlock(loop.body, indent)
-        Doc.text("while") + condition + Doc.space + body
+        val condition = controlCondition(loop.expr, "do")
+        val body = requiredBlock(loop.body)
+        L.text("while") + condition + L.space + body
       }
       case loop: Term.Do => {
-        val body = requiredBlock(loop.body, indent)
-        val condition = parenthesized(tree(loop.expr, indent + 2, lineStart = true))
-        Doc.text("do ") + body + Doc.text(" while ") + condition
+        val body = requiredBlock(loop.body)
+        val condition = parenthesized(tree(loop.expr, lineStart = true))
+        L.text("do ") + body + L.text(" while ") + condition
       }
-      case _: Term.EndMarker => Doc.empty
+      case _: Term.EndMarker => L.empty
       case interpolation: Term.Interpolate => {
-        val prefix = tree(interpolation.prefix, indent)
+        val prefix = tree(interpolation.prefix)
         val quote = interpolation.tokens.collectFirst {
           case start: Token.Interpolation.Start => start.text
         }.getOrElse("\"")
         val stripMargin = quote == "\"\"\"" && hasStripMargin(interpolation) && canAlignMargins(interpolation)
-        val contents = literalParts(interpolation.parts, interpolation.args, indent, interpolated = true,
+        val contents = literalParts(interpolation.parts, interpolation.args, interpolated = true,
           stripMargin = stripMargin)
-        val body = Doc.text(quote) + contents + Doc.text(quote)
+        val body = L.text(quote) + contents + L.text(quote)
         prefix + (if (stripMargin) {
-          body.hang(if (interpolation.parts.head.value.toString.startsWith("|")) 3 else 2)
+          body.hardIndent(if (interpolation.parts.head.value.toString.startsWith("|")) 3 else 2).aligned
         } else body)
       }
-      case xml: Term.Xml => literalParts(xml.parts, xml.args, indent, interpolated = false)
+      case xml: Term.Xml => literalParts(xml.parts, xml.args, interpolated = false)
       case conditional: Term.If => {
-        val mods = modifiers(conditional.mods, indent)
-        val condition = controlCondition(conditional.cond, "then", indent)
-        val thenBranch = requiredBlock(conditional.thenp, indent)
+        val mods = modifiers(conditional.mods)
+        val condition = controlCondition(conditional.cond, "then")
+        val thenBranch = requiredBlock(conditional.thenp)
         val elseBranch = if (
           conditional.elsep.isInstanceOf[Lit.Unit] &&
           conditional.elsep.begOffset == conditional.elsep.endOffset
         ) {
-          Doc.empty
-        } else Doc.text(" else") + spaced(conditional.elsep, indent,
-          (_, depth) => elseBody(conditional.elsep, depth))
-        mods + Doc.text("if") + condition + Doc.space + thenBranch + elseBranch
+          L.empty
+        } else L.text(" else") + spaced(conditional.elsep,
+          _ => elseBody(conditional.elsep))
+        mods + L.text("if") + condition + L.space + thenBranch + elseBranch
       }
       case matching: Term.Match => {
-        val mods = modifiers(matching.mods, indent)
-        val expression = inContext(TreeSyntacticGroup.PostfixExpr, matching.expr, indent)
-        val cases = tree(matching.casesBlock, indent)
-        mods + expression + Doc.text(" match ") + cases
+        val mods = modifiers(matching.mods)
+        val expression = inContext(TreeSyntacticGroup.PostfixExpr, matching.expr)
+        val cases = tree(matching.casesBlock)
+        mods + expression + L.text(" match ") + cases
       }
       case matching: Term.SelectMatch => {
-        val mods = modifiers(matching.mods, indent)
-        val expression = inContext(TreeSyntacticGroup.SimpleExpr, matching.expr, indent)
-        val cases = tree(matching.casesBlock, indent)
-        mods + expression + Doc.text(".match ") + cases
+        val mods = modifiers(matching.mods)
+        val expression = inContext(TreeSyntacticGroup.SimpleExpr, matching.expr)
+        val cases = tree(matching.casesBlock)
+        mods + expression + L.text(".match ") + cases
       }
       case select: Term.SelectPostfix => {
         val commented = firstCommentLine(select.name.begOffset).nonEmpty
         val qualifier = if (commented) parenthesized {
-          val body = atom(select.qual, indent + 2)
-          val footer = comments(select.name.begOffset, indent + 2)
-          body + (if (footer.isEmpty) Doc.empty else hardLine + footer)
-        } else atom(select.qual, indent)
-        val name = tree(select.name, indent)
-        qualifier + Doc.space + name
+          val body = atom(select.qual)
+          val footer = comments(select.name.begOffset)
+          body + (if (footer.isEmpty) L.empty else hardLine + footer)
+        } else atom(select.qual)
+        val name = tree(select.name)
+        qualifier + L.space + name
       }
-      case quote: Term.QuotedMacroExpr => Doc.char('\'') + tree(quote.body, indent)
+      case quote: Term.QuotedMacroExpr => L.char('\'') + tree(quote.body)
       case quote: Term.QuotedMacroType =>
-        tree(quote.tpe, indent + 2).tightBracketBy(Doc.text("'["), Doc.char(']'))
-      case splice: Term.SplicedMacroExpr => Doc.char('$') + tree(splice.body, indent)
+        delimited(L.text("'["), tree(quote.tpe), L.char(']'))
+      case splice: Term.SplicedMacroExpr => L.char('$') + tree(splice.body)
       case splice: Term.SplicedMacroPat =>
-        Doc.text("${") + tree(splice.pat, indent) + Doc.char('}')
+        L.text("${") + tree(splice.pat) + L.char('}')
       case matching: Term.SubMatch => {
-        val mods = modifiers(matching.mods, indent)
-        val expression = inContext(TreeSyntacticGroup.PostfixExpr, matching.expr, indent)
-        val cases = tree(matching.casesBlock, indent)
-        mods + expression + Doc.text(" match ") + cases
+        val mods = modifiers(matching.mods)
+        val expression = inContext(TreeSyntacticGroup.PostfixExpr, matching.expr)
+        val cases = tree(matching.casesBlock)
+        mods + expression + L.text(" match ") + cases
 
       }
-      case _ => compoundSyntax(value, indent)
+      case _ => compoundSyntax(value)
     }
 
-    private def typeSyntax(value: Tree, indent: Int): Doc = value match {
+    private def typeSyntax(value: Tree): Layout = value match {
       case applied: Type.Apply => {
-        val fun = atom(applied.tpe, indent)
-        val arguments = tree(applied.argClause, indent)
+        val fun = atom(applied.tpe)
+        val arguments = tree(applied.argClause)
         fun + arguments
       }
       case select: Type.Select => {
-        val qualifier = atom(select.qual, indent)
-        val name = tree(select.name, indent)
-        qualifier + Doc.char('.') + name
+        val qualifier = atom(select.qual)
+        val name = tree(select.name)
+        qualifier + L.char('.') + name
       }
-      case tuple: Type.Tuple => clause(tuple, tuple.args, "(", ")", indent)
+      case tuple: Type.Tuple => clause(tuple, tuple.args, "(", ")")
       case function: Type.Function => {
-        val parameters = tree(function.paramClause, indent)
-        val result = spaced(function.res, indent)
-        parameters + Doc.text(" =>") + result
+        val parameters = tree(function.paramClause)
+        val result = spaced(function.res)
+        parameters + L.text(" =>") + result
       }
       case tpe: Type.ApplyInfix => {
-        val lhs = infixOperand(tpe, tpe.lhs, indent)
-        val op = spaced(tpe.op, indent)
-        val rhs = spaced(tpe.rhs, indent, (value, depth) => infixOperand(tpe, value, depth))
+        val lhs = infixOperand(tpe, tpe.lhs)
+        val op = spaced(tpe.op)
+        val rhs = spaced(tpe.rhs, value => infixOperand(tpe, value))
         lhs + op + rhs
       }
-      case tpe: Type.Wildcard => Doc.char('?') + tree(tpe.bounds, indent)
-      case tpe: Type.AnonymousLambda => tree(tpe.tpe, indent)
+      case tpe: Type.Wildcard => L.char('?') + tree(tpe.bounds)
+      case tpe: Type.AnonymousLambda => tree(tpe.tpe)
       case tpe: Type.AnonymousParam =>
-        tpe.variant.fold(Doc.empty)(tree(_, indent)) + Doc.char('*')
+        tpe.variant.fold(L.empty)(tree(_)) + L.char('*')
       case tpe: Type.BoundsAlias => {
-        val bound = tree(tpe.bounds, indent)
-        val name = spaced(tpe.name, indent)
-        bound + Doc.text(" as") + name
+        val bound = tree(tpe.bounds)
+        val name = spaced(tpe.name)
+        bound + L.text(" as") + name
       }
-      case tpe: Type.ByName => Doc.text("=>") + spaced(tpe.tpe, indent)
+      case tpe: Type.ByName => L.text("=>") + spaced(tpe.tpe)
       case tpe: Type.ContextFunction => {
-        val parameters = tree(tpe.paramClause, indent)
-        val result = spaced(tpe.res, indent)
-        parameters + Doc.text(" ?=>") + result
+        val parameters = tree(tpe.paramClause)
+        val result = spaced(tpe.res)
+        parameters + L.text(" ?=>") + result
       }
-      case tpe: Type.Repeated => atom(tpe.tpe, indent) + Doc.char('*')
-      case tpe: Type.Singleton => tree(tpe.ref, indent) + Doc.text(".type")
-      case tpe: Type.Var => tree(tpe.name, indent)
+      case tpe: Type.Repeated => atom(tpe.tpe) + L.char('*')
+      case tpe: Type.Singleton => tree(tpe.ref) + L.text(".type")
+      case tpe: Type.Var => tree(tpe.name)
       case tpe: Type.Annotate => {
-        val value = atom(tpe.tpe, indent)
-        val annotations = tpe.annots.iterator.map(spaced(_, indent)).toVector
-        value + Doc.cat(annotations)
+        val value = atom(tpe.tpe)
+        val annotations = tpe.annots.iterator.map(spaced(_)).toVector
+        value + L.cat(annotations)
       }
       case tpe: Type.TypedParam => {
-        val mods = modifiers(tpe.mods, indent)
-        val name = tree(tpe.name, indent)
-        val value = spaced(tpe.typ, indent)
-        mods + name + Doc.char(':') + value
+        val mods = modifiers(tpe.mods)
+        val name = tree(tpe.name)
+        val value = spaced(tpe.typ)
+        mods + name + L.char(':') + value
       }
-      case _: Type.PatWildcard => Doc.char('_')
+      case _: Type.PatWildcard => L.char('_')
       case projected: Type.Project => {
-        val qualifier = atom(projected.qual, indent)
-        val name = tree(projected.name, indent)
-        qualifier + Doc.char('#') + name
+        val qualifier = atom(projected.qual)
+        val name = tree(projected.name)
+        qualifier + L.char('#') + name
       }
       case compound: Type.With => {
-        val lhs = inContext(TreeSyntacticGroup.WithTyp, compound.lhs, indent)
-        val rhs = spaced(compound.rhs, indent, (value, depth) => inContext(TreeSyntacticGroup.WithTyp, value, depth))
-        lhs + Doc.text(" with") + rhs
+        val lhs = inContext(TreeSyntacticGroup.WithTyp, compound.lhs)
+        val rhs = spaced(compound.rhs, value => inContext(TreeSyntacticGroup.WithTyp, value))
+        lhs + L.text(" with") + rhs
       }
       case refinement: Type.Refine => {
-        val base = refinement.tpe.map(inContext(TreeSyntacticGroup.WithTyp, _, indent))
-        val body = tree(refinement.body, indent)
-        base.fold(Doc.empty)(_ + Doc.space) + body
+        val base = refinement.tpe.map(inContext(TreeSyntacticGroup.WithTyp, _))
+        val body = tree(refinement.body)
+        base.fold(L.empty)(_ + L.space) + body
       }
       case lambda: Type.Lambda => {
-        val parameters = tree(lambda.tparamClause, indent)
-        val result = spaced(lambda.tpe, indent)
-        parameters + Doc.text(" =>>") + result
+        val parameters = tree(lambda.tparamClause)
+        val result = spaced(lambda.tpe)
+        parameters + L.text(" =>>") + result
       }
       case function: Type.PolyFunction => {
-        val parameters = tree(function.tparamClause, indent)
-        val result = spaced(function.tpe, indent)
-        parameters + Doc.text(" =>") + result
+        val parameters = tree(function.tparamClause)
+        val result = spaced(function.tpe)
+        parameters + L.text(" =>") + result
       }
       case function: Type.PureFunction => {
-        val parameters = tree(function.paramClause, indent)
-        val result = spaced(function.res, indent)
-        parameters + Doc.text(" ->") + result
+        val parameters = tree(function.paramClause)
+        val result = spaced(function.res)
+        parameters + L.text(" ->") + result
       }
       case function: Type.PureContextFunction => {
-        val parameters = tree(function.paramClause, indent)
-        val result = spaced(function.res, indent)
-        parameters + Doc.text(" ?->") + result
+        val parameters = tree(function.paramClause)
+        val result = spaced(function.res)
+        parameters + L.text(" ?->") + result
       }
-      case byName: Type.PureByName => Doc.text("->") + spaced(byName.tpe, indent)
+      case byName: Type.PureByName => L.text("->") + spaced(byName.tpe)
       case argument: Type.FunctionArg => {
-        val mods = modifiers(argument.mods, indent)
-        val tpe = tree(argument.tpe, indent)
+        val mods = modifiers(argument.mods)
+        val tpe = tree(argument.tpe)
         mods + tpe
       }
       case assignment: Type.Assign => {
-        val name = tree(assignment.name, indent)
-        val rhs = assignmentBody(assignment.rhs, indent, allowBreak = false)
+        val name = tree(assignment.name)
+        val rhs = assignmentBody(assignment.rhs, allowBreak = false)
         name + rhs
       }
       case matching: Type.Match => {
-        val tpe = inContext(TreeSyntacticGroup.AnyInfixTyp, matching.tpe, indent)
-        val cases = tree(matching.casesBlock, indent)
-        tpe + Doc.text(" match ") + cases
+        val tpe = inContext(TreeSyntacticGroup.AnyInfixTyp, matching.tpe)
+        val cases = tree(matching.casesBlock)
+        tpe + L.text(" match ") + cases
       }
       case block: Type.Block => {
-        val definitions = block.typeDefs.iterator.map(tree(_, indent)).toVector
-        val result = tree(block.tpe, indent)
+        val definitions = block.typeDefs.iterator.map(tree(_)).toVector
+        val result = tree(block.tpe)
         // Newlines inside quoted type brackets cannot separate these aliases.
-        Doc.intercalate(Doc.text("; "), definitions :+ result)
+        L.intercalate(L.text("; "), definitions :+ result)
       }
       case capturing: Type.Capturing => {
-        val captures = tree(capturing.caps, indent)
+        val captures = tree(capturing.caps)
         val body = capturing.tpe match {
           case function: Type.ParamFunctionType => {
-              val parameters = tree(function.paramClause, indent)
-              val result = spaced(function.res, indent)
+              val parameters = tree(function.paramClause)
+              val result = spaced(function.res)
               val arrow = function match {
                 case _: Type.Function => "=>"
                 case _: Type.ContextFunction => "?=>"
                 case _: Type.PureFunction => "->"
                 case _: Type.PureContextFunction => "?->"
               }
-              parameters + Doc.space + Doc.text(arrow) + captures + result
+              parameters + L.space + L.text(arrow) + captures + result
             }
           case byName: Type.ByNameType => {
-              val result = spaced(byName.res, indent)
+              val result = spaced(byName.res)
               val arrow = byName match {
                 case _: Type.ByName => "=>"
                 case _: Type.PureByName => "->"
               }
-              Doc.text(arrow) + captures + result
+              L.text(arrow) + captures + result
             }
-          case tpe => atom(tpe, indent) + Doc.char('^') + captures
+          case tpe => atom(tpe) + L.char('^') + captures
         }
         body
       }
-      case macroType: Type.Macro => tree(macroType.body, indent)
-      case _ => compoundSyntax(value, indent)
+      case macroType: Type.Macro => tree(macroType.body)
+      case _ => compoundSyntax(value)
     }
 
-    private def patternSyntax(value: Tree, indent: Int): Doc = value match {
-      case pattern: Pat.Var => tree(pattern.name, indent)
-      case _: Pat.Wildcard => Doc.char('_')
-      case pattern: Pat.Tuple => clause(pattern, pattern.args, "(", ")", indent)
+    private def patternSyntax(value: Tree): Layout = value match {
+      case pattern: Pat.Var => tree(pattern.name)
+      case _: Pat.Wildcard => L.char('_')
+      case pattern: Pat.Tuple => clause(pattern, pattern.args, "(", ")")
       case pattern: Pat.Typed => {
-        val lhs = inContext(TreeSyntacticGroup.SimplePattern, pattern.lhs, indent)
-        val rhs = spaced(pattern.rhs, indent, (value, depth) => inContext(TreeSyntacticGroup.RefineTyp, value, depth))
-        lhs + Doc.char(':') + rhs
+        val lhs = inContext(TreeSyntacticGroup.SimplePattern, pattern.lhs)
+        val rhs = spaced(pattern.rhs, value => inContext(TreeSyntacticGroup.RefineTyp, value))
+        lhs + L.char(':') + rhs
       }
       case pattern: Pat.Extract => {
-        val fun = atom(pattern.fun, indent)
-        val arguments = tree(pattern.argClause, indent)
+        val fun = atom(pattern.fun)
+        val arguments = tree(pattern.argClause)
         fun + arguments
       }
       case pattern: Pat.ExtractInfix => {
         val commented = firstCommentLine(pattern.endOffset).nonEmpty
-        val depth = if (commented) indent + 2 else indent
-        val lhs = infixOperand(pattern, pattern.lhs, depth)
-        val op = spaced(pattern.op, depth)
+        val lhs = infixOperand(pattern, pattern.lhs)
+        val op = spaced(pattern.op)
         val rhs = pattern.argClause.values match {
-          case (_: Lit.Unit | _: Pat.Tuple) :: Nil => spaced(pattern.argClause, depth)
-          case single :: Nil => spaced(single, depth, (value, depth) => infixOperand(pattern, value, depth))
-          case _ => spaced(pattern.argClause, depth)
+          case (_: Lit.Unit | _: Pat.Tuple) :: Nil => spaced(pattern.argClause)
+          case single :: Nil => spaced(single, value => infixOperand(pattern, value))
+          case _ => spaced(pattern.argClause)
         }
         val contents = lhs + op + rhs
         if (commented) parenthesized(contents, multiline = true) else contents
       }
       case pattern: Pat.Bind => {
-        val lhs = inContext(TreeSyntacticGroup.SimplePattern, pattern.lhs, indent)
-        val rhs = spaced(pattern.rhs, indent, (value, depth) => inContext(TreeSyntacticGroup.AnyPattern3, value, depth))
-        lhs + Doc.text(" @") + rhs
+        val lhs = inContext(TreeSyntacticGroup.SimplePattern, pattern.lhs)
+        val rhs = spaced(pattern.rhs, value => inContext(TreeSyntacticGroup.AnyPattern3, value))
+        lhs + L.text(" @") + rhs
       }
       case pattern: Pat.Alternative => {
-        val lhs = inContext(TreeSyntacticGroup.Pattern, pattern.lhs, indent)
-        val rhs = spaced(pattern.rhs, indent, (value, depth) => inContext(TreeSyntacticGroup.Pattern, value, depth))
-        lhs + Doc.text(" |") + rhs
+        val lhs = inContext(TreeSyntacticGroup.Pattern, pattern.lhs)
+        val rhs = spaced(pattern.rhs, value => inContext(TreeSyntacticGroup.Pattern, value))
+        lhs + L.text(" |") + rhs
       }
-      case pattern: Pat.Given => Doc.text("given") + spaced(pattern.tpe, indent)
-      case _: Pat.SeqWildcard => Doc.text("_*")
-      case repeated: Pat.Repeated => tree(repeated.name, indent) + Doc.char('*')
+      case pattern: Pat.Given => L.text("given") + spaced(pattern.tpe)
+      case _: Pat.SeqWildcard => L.text("_*")
+      case repeated: Pat.Repeated => tree(repeated.name) + L.char('*')
       case assignment: Pat.Assign => {
-        val name = tree(assignment.name, indent)
-        val rhs = assignmentBody(assignment.rhs, indent, allowBreak = false)
+        val name = tree(assignment.name)
+        val rhs = assignmentBody(assignment.rhs, allowBreak = false)
         name + rhs
       }
-      case macroPattern: Pat.Macro => tree(macroPattern.body, indent)
+      case macroPattern: Pat.Macro => tree(macroPattern.body)
       case interpolation: Pat.Interpolate => {
-        val prefix = tree(interpolation.prefix, indent)
-        val contents = literalParts(interpolation.parts, interpolation.args, indent, interpolated = true)
+        val prefix = tree(interpolation.prefix)
+        val contents = literalParts(interpolation.parts, interpolation.args, interpolated = true)
         val quote = interpolation.tokens.collectFirst {
           case start: Token.Interpolation.Start => start.text
         }.getOrElse("\"")
-        prefix + Doc.text(quote) + contents + Doc.text(quote)
+        prefix + L.text(quote) + contents + L.text(quote)
       }
-      case xml: Pat.Xml => literalParts(xml.parts, xml.args, indent, interpolated = false)
+      case xml: Pat.Xml => literalParts(xml.parts, xml.args, interpolated = false)
 
-      case _ => compoundSyntax(value, indent)
+      case _ => compoundSyntax(value)
     }
 
-    private def compoundSyntax(value: Tree, indent: Int): Doc = value match {
-      case source: Source => statements(source, source.stats, indent)
+    private def compoundSyntax(value: Tree): Layout = value match {
+      case source: Source => statements(source, source.stats)
       case pkg: Pkg => {
-        val name = spaced(pkg.ref, indent)
+        val name = spaced(pkg.ref)
         val comment = firstCommentLine(pkg.body.stats.headOption.fold(pkg.body.endOffset)(_.begOffset))
         val firstLine = comment.orElse(pkg.body.stats.headOption.map(_.pos.startLine)).getOrElse(pkg.ref.pos.endLine)
-        val body = tree(pkg.body, indent)
-        val separator = if (body.isEmpty) Doc.empty
-        else if (packageNeedsBraces(pkg)) Doc.space
-        else if (comment.nonEmpty) hardLine else statementGap(pkg.ref.pos.endLine, firstLine, indent)
-        Doc.text("package") + name + separator + body
+        val body = tree(pkg.body)
+        val separator = if (body.isEmpty) L.empty
+        else if (packageNeedsBraces(pkg)) L.space
+        else if (comment.nonEmpty) hardLine else statementGap(pkg.ref.pos.endLine, firstLine)
+        L.text("package") + name + separator + body
       }
       case body: Pkg.Body if body.parent.exists {
             case pkg: Pkg => !packageNeedsBraces(pkg)
             case _ => false
-          } => statements(body, body.stats, indent)
-      case body: Pkg.Body => braces(statements(body, body.stats, indent + 2))
+          } => statements(body, body.stats)
+      case body: Pkg.Body => braces(statements(body, body.stats))
       case obj: Defn.Object => {
-        val mods = modifiers(obj.mods, indent)
-        val name = spaced(obj.name, indent)
-        val body = templateSuffix(obj.templ, indent)
-        mods + Doc.text("object") + name + body
+        val mods = modifiers(obj.mods)
+        val name = spaced(obj.name)
+        val body = templateSuffix(obj.templ)
+        mods + L.text("object") + name + body
       }
       case template: Template
           if template.earlyClause.isEmpty && template.inits.isEmpty && template.derives.isEmpty =>
-        tree(template.body, indent)
+        tree(template.body)
       case body: Template.Body if canOmitEmptyBody(body) &&
-          (body.begOffset == body.endOffset || firstCommentLine(body.endOffset).isEmpty) => Doc.empty
+          (body.begOffset == body.endOffset || firstCommentLine(body.endOffset).isEmpty) => L.empty
       case body: Template.Body if body.selfOpt.isEmpty =>
-        braces(statements(body, body.stats, indent + 2))
+        braces(statements(body, body.stats))
       case definition: Defn.Val => {
-        val mods = modifiers(definition.mods, indent)
-        val patterns = definition.pats.iterator.map(spaced(_, indent)).toVector
-        val tpe = definition.decltpe.map(value => Doc.char(':') + spaced(value, indent))
-        val header = mods + Doc.text("val") + Doc.intercalate(Doc.comma, patterns) + tpe.getOrElse(Doc.empty)
-        header + assignmentBody(definition.rhs, indent)
+        val mods = modifiers(definition.mods)
+        val patterns = definition.pats.iterator.map(spaced(_).prio(1)).toVector
+        val tpe = definition.decltpe.map(value => L.char(':') + spaced(value))
+        val header = mods + L.text("val") + L.intercalate(L.comma, patterns) + tpe.getOrElse(L.empty)
+        header + assignmentBody(definition.rhs)
       }
       case definition: Defn.Def => {
-        val mods = modifiers(definition.mods, indent)
-        val signature = methodSignature(definition.name, definition.paramClauseGroups, definition.decltpe, indent)
-        val header = mods + Doc.text("def") + signature
-        header + assignmentBody(definition.body, indent)
+        val mods = modifiers(definition.mods)
+        val signature = methodSignature(definition.name, definition.paramClauseGroups, definition.decltpe)
+        val header = mods + L.text("def") + signature
+        val body = assignmentBody(definition.body).grouped.prio(2)
+        (header + body).grouped
       }
       case group: Member.ParamClauseGroup => {
-        val types = tree(group.tparamClause, indent)
-        val parameters = group.paramClauses.iterator.map(tree(_, indent)).toVector
-        types + Doc.cat(parameters)
+        val types = tree(group.tparamClause)
+        val parameters = group.paramClauses.iterator.map(tree(_)).toVector
+        types + L.cat(parameters)
       }
-      case parameters: Type.ParamClause if parameters.values.isEmpty => Doc.empty
-      case parameters: Type.ParamClause => clause(parameters, parameters.values, "[", "]", indent)
+      case parameters: Type.ParamClause if parameters.values.isEmpty => L.empty
+      case parameters: Type.ParamClause => clause(parameters, parameters.values, "[", "]")
       case parameter: Type.Param => {
-        val mods = modifiers(parameter.mods, indent)
-        val name = tree(parameter.name, indent)
-        val parameters = tree(parameter.tparamClause, indent)
-        val bounds = tree(parameter.bounds, indent)
+        val mods = modifiers(parameter.mods)
+        val name = tree(parameter.name)
+        val parameters = tree(parameter.tparamClause)
+        val bounds = tree(parameter.bounds)
         mods + name + parameters + bounds
       }
       case bounds: Type.Bounds if bounds.view.isEmpty => {
-        val lower = bounds.lo.map(spaced(_, indent))
-        val upper = bounds.hi.map(spaced(_, indent))
-        val context = bounds.context.iterator.map(spaced(_, indent)).toVector
-        lower.fold(Doc.empty)(Doc.text(" >:") + _) +
-        upper.fold(Doc.empty)(Doc.text(" <:") + _) +
-        Doc.cat(context.map(Doc.char(':') + _))
+        val lower = bounds.lo.map(spaced(_))
+        val upper = bounds.hi.map(spaced(_))
+        val context = bounds.context.iterator.map(spaced(_)).toVector
+        lower.fold(L.empty)(L.text(" >:") + _) +
+        upper.fold(L.empty)(L.text(" <:") + _) +
+        L.cat(context.map(L.char(':') + _))
       }
       case parameters: Term.ParamClause => {
         val caseFields = parameters.values.lengthCompare(1) > 0 && parameters.parent.exists {
@@ -1601,265 +1678,265 @@ private[csf] object Printer {
             }
           case _ => false
         }
-        clause(parameters, parameters.values, "(", ")", indent,
-          parameters.mod.fold(Doc.empty)(mod => tree(mod, indent + 2, lineStart = true)),
+        clause(parameters, parameters.values, "(", ")",
+          parameters.mod.fold(L.empty)(mod => tree(mod, lineStart = true)),
           forceMultiline = caseFields)
       }
       case parameter: Term.Param => {
-        val mods = modifiers(parameter.mods.iterator.filterNot(_.isInstanceOf[Mod.ParamsType]).toVector, indent)
-        val name = tree(parameter.name, indent)
+        val mods = modifiers(parameter.mods.iterator.filterNot(_.isInstanceOf[Mod.ParamsType]).toVector)
+        val name = tree(parameter.name)
         val tpe = parameter.decltpe.map(value =>
-          if (parameter.name.value.isEmpty) tree(value, indent) else Doc.char(':') + spaced(value, indent))
-        val default = parameter.default.map(assignmentBody(_, indent))
-        mods + name + tpe.getOrElse(Doc.empty) + default.getOrElse(Doc.empty)
+          if (parameter.name.value.isEmpty) tree(value) else L.char(':') + spaced(value))
+        val default = parameter.default.map(assignmentBody(_))
+        mods + name + tpe.getOrElse(L.empty) + default.getOrElse(L.empty)
       }
       case arguments: Term.ArgClause =>
-        Doc.cat(argumentParts(arguments, indent).map(_.doc))
-      case arguments: Type.ArgClause => clause(arguments, arguments.values, "[", "]", indent)
-      case cases: Term.CasesBlock => braces(statements(cases, cases.cases, indent + 2))
+        callArguments(arguments)
+      case arguments: Type.ArgClause => clause(arguments, arguments.values, "[", "]")
+      case cases: Term.CasesBlock => braces(statements(cases, cases.cases))
       case branch: Case => {
-        val header = caseHeader(branch, indent)
+        val header = caseHeader(branch)
         if (branch.body.isInstanceOf[Term.SubMatch]) {
-          header + Doc.text(" if ") + tree(branch.body, indent)
-        } else arrowBody(header + arrowSuffix)(caseContents(branch, indent + 2))
+          header + L.text(" if ") + tree(branch.body)
+        } else arrowBody(header + arrowSuffix)(caseContents(branch))
       }
       case parameters: Type.FuncParamClause => parameters.values match {
           case single :: Nil if !single.isInstanceOf[Type.Tuple] &&
               !single.isInstanceOf[Type.ByNameType] && !single.isInstanceOf[Type.FunctionParamOrArg] &&
               !single.isInstanceOf[Type.ParamFunctionType] && !single.isInstanceOf[Type.PolyFunction] =>
-            tree(single, indent)
-          case _ => clause(parameters, parameters.values, "(", ")", indent)
+            tree(single)
+          case _ => clause(parameters, parameters.values, "(", ")")
         }
       case imported: Import => {
-        val docs = imported.importers.iterator.map(spaced(_, indent)).toVector
-        Doc.text("import") + Doc.intercalate(Doc.comma, docs)
+        val docs = imported.importers.iterator.map(spaced(_)).toVector
+        L.text("import") + L.intercalate(L.comma, docs)
       }
       case importer: Importer => {
-        val qualifier = tree(importer.ref, indent)
+        val qualifier = tree(importer.ref)
         val selections = importer.importees match {
-          case (single: Importee.Name) :: Nil => tree(single, indent)
-          case (single: Importee.Wildcard) :: Nil => tree(single, indent)
-          case _ => clause(importer, importer.importees, "{", "}", indent)
+          case (single: Importee.Name) :: Nil => tree(single)
+          case (single: Importee.Wildcard) :: Nil => tree(single)
+          case _ => clause(importer, importer.importees, "{", "}")
         }
-        qualifier + Doc.char('.') + selections
+        qualifier + L.char('.') + selections
       }
-      case selection: Importee.Name => tree(selection.name, indent)
-      case _: Importee.Wildcard => Doc.char('*')
+      case selection: Importee.Name => tree(selection.name)
+      case _: Importee.Wildcard => L.char('*')
       case rename: Importee.Rename => {
-        val name = tree(rename.name, indent)
-        val renamed = spaced(rename.rename, indent)
-        name + Doc.text(" as") + renamed
+        val name = tree(rename.name)
+        val renamed = spaced(rename.rename)
+        name + L.text(" as") + renamed
       }
-      case unimport: Importee.Unimport => tree(unimport.name, indent) + Doc.text(" as _")
-      case _: Importee.GivenAll => Doc.text("given")
-      case imported: Importee.Given => Doc.text("given") + spaced(imported.tpe, indent)
-      case _: Mod.Final => Doc.text("final")
-      case _: Mod.Lazy => Doc.text("lazy")
-      case _: Mod.Override => Doc.text("override")
-      case _: Mod.Inline => Doc.text("inline")
-      case _: Mod.Transparent => Doc.text("transparent")
-      case _: Mod.Implicit => Doc.text("implicit")
-      case _: Mod.Using => Doc.text("using")
-      case _: Mod.Covariant => Doc.char('+')
-      case _: Mod.Contravariant => Doc.char('-')
+      case unimport: Importee.Unimport => tree(unimport.name) + L.text(" as _")
+      case _: Importee.GivenAll => L.text("given")
+      case imported: Importee.Given => L.text("given") + spaced(imported.tpe)
+      case _: Mod.Final => L.text("final")
+      case _: Mod.Lazy => L.text("lazy")
+      case _: Mod.Override => L.text("override")
+      case _: Mod.Inline => L.text("inline")
+      case _: Mod.Transparent => L.text("transparent")
+      case _: Mod.Implicit => L.text("implicit")
+      case _: Mod.Using => L.text("using")
+      case _: Mod.Covariant => L.char('+')
+      case _: Mod.Contravariant => L.char('-')
       case modifier: Mod.Private => {
-        val within = tree(modifier.within, indent)
-        Doc.text("private") + (if (within.isEmpty) Doc.empty else Doc.char('[') + within + Doc.char(']'))
+        val within = tree(modifier.within)
+        L.text("private") + (if (within.isEmpty) L.empty else L.char('[') + within + L.char(']'))
       }
       case modifier: Mod.Protected => {
-        val within = tree(modifier.within, indent)
-        Doc.text("protected") + (if (within.isEmpty) Doc.empty else Doc.char('[') + within + Doc.char(']'))
+        val within = tree(modifier.within)
+        L.text("protected") + (if (within.isEmpty) L.empty else L.char('[') + within + L.char(']'))
       }
       case definition: (Defn.Class | Defn.Trait | Defn.Enum) => {
-        val mods = modifiers(definition.mods, indent)
-        val name = spaced(definition.name, indent)
-        val parameters = tree(definition.tparamClause, indent)
-        val constructor = tree(definition.ctor, indent)
-        val template = templateSuffix(definition.templ, indent)
+        val mods = modifiers(definition.mods)
+        val name = spaced(definition.name)
+        val parameters = tree(definition.tparamClause)
+        val constructor = tree(definition.ctor)
+        val template = templateSuffix(definition.templ)
         val keyword = definition match {
           case _: Defn.Class => "class"
           case _: Defn.Trait => "trait"
           case _: Defn.Enum => "enum"
         }
-        mods + Doc.text(keyword) + name + parameters + constructor + template
+        mods + L.text(keyword) + name + parameters + constructor + template
       }
       case definition: Defn.EnumCase => {
-        val mods = modifiers(definition.mods, indent)
-        val name = spaced(definition.name, indent)
-        val parameters = tree(definition.tparamClause, indent)
-        val constructor = tree(definition.ctor, indent)
-        val parents = if (definition.inits.isEmpty) Doc.empty else arrowTail(2) {
-          val values = definition.inits.iterator.map(spaced(_, indent + 2)).toVector
-          Doc.text("extends") + Doc.intercalate(Doc.text(" with"), values)
+        val mods = modifiers(definition.mods)
+        val name = spaced(definition.name)
+        val parameters = tree(definition.tparamClause)
+        val constructor = tree(definition.ctor)
+        val parents = if (definition.inits.isEmpty) L.empty else arrowTail(2) {
+          val values = definition.inits.iterator.map(spaced(_)).toVector
+          L.text("extends") + L.intercalate(L.text(" with"), values)
         }
-        mods + Doc.text("case") + name + parameters + constructor + parents
+        mods + L.text("case") + name + parameters + constructor + parents
       }
       case definition: Defn.RepeatedEnumCase => {
-        val mods = modifiers(definition.mods, indent)
-        val names = definition.cases.iterator.map(spaced(_, indent)).toVector
-        mods + Doc.text("case") + Doc.intercalate(Doc.comma, names)
+        val mods = modifiers(definition.mods)
+        val names = definition.cases.iterator.map(spaced(_)).toVector
+        mods + L.text("case") + L.intercalate(L.comma, names)
       }
       case definition: Defn.Given => {
-        givenSignature(definition.mods, definition.name, definition.paramClauseGroups, definition.templ, indent)
+        givenSignature(definition.mods, definition.name, definition.paramClauseGroups, definition.templ)
       }
       case definition: Defn.GivenAlias => {
         val signature = givenSignature(definition.mods, definition.name, definition.paramClauseGroups,
-          definition.decltpe, indent)
-        signature + assignmentBody(definition.body, indent)
+          definition.decltpe)
+        signature + assignmentBody(definition.body)
       }
       case definition: Defn.ExtensionGroup => {
-        val parameters = definition.paramClauseGroup.map(tree(_, indent))
+        val parameters = definition.paramClauseGroup.map(tree(_))
         val body = definition.body match {
-          case block: Term.Block => tree(block, indent)
-          case block: Stat.Block => tree(block, indent)
-          case stat => braces(statements(definition, Vector(stat), indent + 2))
+          case block: Term.Block => tree(block)
+          case block: Stat.Block => tree(block)
+          case stat => braces(statements(definition, Vector(stat)))
         }
-        Doc.text("extension ") + parameters.getOrElse(Doc.empty) + Doc.space + body
+        L.text("extension ") + parameters.getOrElse(L.empty) + L.space + body
       }
       case definition: Defn.Type => {
-        val mods = modifiers(definition.mods, indent)
-        val name = spaced(definition.name, indent)
-        val parameters = tree(definition.tparamClause, indent)
-        val bounds = tree(definition.bounds, indent)
-        val body = assignmentBody(definition.body, indent)
-        mods + Doc.text("type") + name + parameters + bounds + body
+        val mods = modifiers(definition.mods)
+        val name = spaced(definition.name)
+        val parameters = tree(definition.tparamClause)
+        val bounds = tree(definition.bounds)
+        val body = assignmentBody(definition.body)
+        mods + L.text("type") + name + parameters + bounds + body
       }
       case definition: Defn.Var => {
-        val mods = modifiers(definition.mods, indent)
-        val patterns = definition.pats.iterator.map(spaced(_, indent)).toVector
-        val result = definition.decltpe.map(value => Doc.char(':') + spaced(value, indent))
-        val header = mods + Doc.text("var") + Doc.intercalate(Doc.comma, patterns) + result.getOrElse(Doc.empty)
-        header + assignmentBody(definition.body, indent)
+        val mods = modifiers(definition.mods)
+        val patterns = definition.pats.iterator.map(spaced(_).prio(1)).toVector
+        val result = definition.decltpe.map(value => L.char(':') + spaced(value))
+        val header = mods + L.text("var") + L.intercalate(L.comma, patterns) + result.getOrElse(L.empty)
+        header + assignmentBody(definition.body)
       }
       case declaration: (Decl.Val | Decl.Var) => {
-        val mods = modifiers(declaration.mods, indent)
-        val patterns = declaration.pats.iterator.map(spaced(_, indent)).toVector
-        val result = spaced(declaration.decltpe, indent)
+        val mods = modifiers(declaration.mods)
+        val patterns = declaration.pats.iterator.map(spaced(_)).toVector
+        val result = spaced(declaration.decltpe)
         val keyword = declaration match {
           case _: Decl.Val => "val"
           case _: Decl.Var => "var"
         }
-        mods + Doc.text(keyword) + Doc.intercalate(Doc.comma, patterns) +
-          Doc.char(':') + result
+        mods + L.text(keyword) + L.intercalate(L.comma, patterns) +
+          L.char(':') + result
       }
       case declaration: Decl.Def => {
-        val mods = modifiers(declaration.mods, indent)
-        val signature = methodSignature(declaration.name, declaration.paramClauseGroups, Some(declaration.decltpe), indent)
-        mods + Doc.text("def") + signature
+        val mods = modifiers(declaration.mods)
+        val signature = methodSignature(declaration.name, declaration.paramClauseGroups, Some(declaration.decltpe))
+        mods + L.text("def") + signature
       }
       case declaration: Decl.Type => {
-        val mods = modifiers(declaration.mods, indent)
-        val name = spaced(declaration.name, indent)
-        val parameters = tree(declaration.tparamClause, indent)
-        val bounds = tree(declaration.bounds, indent)
-        mods + Doc.text("type") + name + parameters + bounds
+        val mods = modifiers(declaration.mods)
+        val name = spaced(declaration.name)
+        val parameters = tree(declaration.tparamClause)
+        val bounds = tree(declaration.bounds)
+        mods + L.text("type") + name + parameters + bounds
       }
       case declaration: Decl.GivenLike => {
-        givenSignature(declaration.mods, declaration.name, declaration.paramClauseGroups, declaration.decltpe, indent)
+        givenSignature(declaration.mods, declaration.name, declaration.paramClauseGroups, declaration.decltpe)
       }
       case constructor: Ctor.Primary => {
-        val mods = Doc.cat(constructor.mods.iterator.map(spaced(_, indent)).toVector)
-        val parameters = constructor.paramClauses.iterator.map(tree(_, indent)).toVector
-        mods + (if (mods.isEmpty || parameters.isEmpty) Doc.empty else Doc.space) + Doc.cat(parameters)
+        val mods = L.cat(constructor.mods.iterator.map(spaced(_)).toVector)
+        val parameters = constructor.paramClauses.iterator.map(tree(_)).toVector
+        mods + (if (mods.isEmpty || parameters.isEmpty) L.empty else L.space) + L.cat(parameters)
       }
       case constructor: Ctor.Secondary => {
-        val mods = modifiers(constructor.mods, indent)
-        val parameters = constructor.paramClauses.iterator.map(tree(_, indent)).toVector
-        val body = assignmentBody(constructor.body, indent)
-        mods + Doc.text("def this") + Doc.cat(parameters) + body
+        val mods = modifiers(constructor.mods)
+        val parameters = constructor.paramClauses.iterator.map(tree(_)).toVector
+        val body = assignmentBody(constructor.body)
+        mods + L.text("def this") + L.cat(parameters) + body
       }
-      case body: Ctor.Block => braces(statements(body, body.init +: body.stats.toVector, indent + 2))
+      case body: Ctor.Block => braces(statements(body, body.init +: body.stats.toVector))
       case init: Init => {
         val tpe = init.tpe match {
           case singleton: Type.Singleton if singleton.ref.isInstanceOf[Term.This] =>
-            tree(singleton.ref, indent)
-          case tpe => atom(tpe, indent)
+            tree(singleton.ref)
+          case tpe => atom(tpe)
         }
-        val arguments = init.argClauses.iterator.map(tree(_, indent)).toVector
-        tpe + Doc.cat(arguments)
+        val arguments = init.argClauses.iterator.map(tree(_)).toVector
+        tpe + L.cat(arguments)
       }
       case self: Self => {
-        val name = tree(self.name, indent)
-        val tpe = self.decltpe.map(value => Doc.char(':') + spaced(value, indent))
-        val alias = if (name.isEmpty && tpe.nonEmpty) Doc.char('_') else name
-        alias + tpe.getOrElse(Doc.empty) + arrowSuffix
+        val name = tree(self.name)
+        val tpe = self.decltpe.map(value => L.char(':') + spaced(value))
+        val alias = if (name.isEmpty && tpe.nonEmpty) L.char('_') else name
+        alias + tpe.getOrElse(L.empty) + arrowSuffix
       }
       case template: Template => {
-        val header = templateHeader(template, indent)
-        val body = tree(template.body, indent)
-        Doc.spread(Vector(header, body).filter(_.nonEmpty))
+        val header = templateHeader(template)
+        val body = tree(template.body)
+        L.spread(Vector(header, body).filter(_.nonEmpty))
       }
       case body: Template.Body => {
-        val self = body.selfOpt.map(tree(_, indent + 2))
-        val stats = statements(body, body.stats, indent + 2)
-        braces(Doc.intercalate(hardLine, (self.toVector :+ stats).filter(_.nonEmpty)))
+        val self = body.selfOpt.map(tree(_))
+        val stats = statements(body, body.stats)
+        braces(L.intercalate(hardLine, (self.toVector :+ stats).filter(_.nonEmpty)))
       }
-      case block: Stat.Block => braces(statements(block, block.stats, indent + 2))
+      case block: Stat.Block => braces(statements(block, block.stats))
       case obj: Pkg.Object => {
-        val mods = modifiers(obj.mods, indent)
-        val name = spaced(obj.name, indent)
-        val template = templateSuffix(obj.templ, indent)
-        Doc.text("package ") + mods + Doc.text("object") + name + template
+        val mods = modifiers(obj.mods)
+        val name = spaced(obj.name)
+        val template = templateSuffix(obj.templ)
+        L.text("package ") + mods + L.text("object") + name + template
       }
-      case annotation: Mod.Annot => Doc.char('@') + tree(annotation.init, indent)
-      case _: Mod.Sealed => Doc.text("sealed")
-      case _: Mod.Open => Doc.text("open")
-      case _: Mod.Case => Doc.text("case")
-      case _: Mod.Abstract => Doc.text("abstract")
-      case _: Mod.ValParam => Doc.text("val")
-      case _: Mod.VarParam => Doc.text("var")
-      case _: Mod.Infix => Doc.text("infix")
-      case _: Mod.Opaque => Doc.text("opaque")
-      case _: Mod.Erased => Doc.text("erased")
-      case _: Mod.Tracked => Doc.text("tracked")
-      case _: Mod.Into => Doc.text("into")
+      case annotation: Mod.Annot => L.char('@') + tree(annotation.init)
+      case _: Mod.Sealed => L.text("sealed")
+      case _: Mod.Open => L.text("open")
+      case _: Mod.Case => L.text("case")
+      case _: Mod.Abstract => L.text("abstract")
+      case _: Mod.ValParam => L.text("val")
+      case _: Mod.VarParam => L.text("var")
+      case _: Mod.Infix => L.text("infix")
+      case _: Mod.Opaque => L.text("opaque")
+      case _: Mod.Erased => L.text("erased")
+      case _: Mod.Tracked => L.text("tracked")
+      case _: Mod.Into => L.text("into")
 
       case exported: Export => {
-        val docs = exported.importers.iterator.map(spaced(_, indent)).toVector
-        Doc.text("export") + Doc.intercalate(Doc.comma, docs)
+        val docs = exported.importers.iterator.map(spaced(_)).toVector
+        L.text("export") + L.intercalate(L.comma, docs)
       }
-      case arguments: Pat.ArgClause => clause(arguments, arguments.values, "(", ")", indent)
+      case arguments: Pat.ArgClause => clause(arguments, arguments.values, "(", ")")
       case enumerators: Term.EnumeratorsBlock =>
-        braces(statements(enumerators, enumerators.enums, indent + 2))
+        braces(statements(enumerators, enumerators.enums))
       case generator: Enumerator.Generator => {
-        val pattern = tree(generator.pat, indent)
-        val rhs = spaced(generator.rhs, indent)
-        pattern + Doc.text(" <-") + rhs
+        val pattern = tree(generator.pat)
+        val rhs = spaced(generator.rhs)
+        pattern + L.text(" <-") + rhs
       }
       case generator: Enumerator.CaseGenerator => {
-        val pattern = spaced(generator.pat, indent)
-        val rhs = spaced(generator.rhs, indent)
-        Doc.text("case") + pattern + Doc.text(" <-") + rhs
+        val pattern = spaced(generator.pat)
+        val rhs = spaced(generator.rhs)
+        L.text("case") + pattern + L.text(" <-") + rhs
       }
       case binding: Enumerator.Val => {
-        val pattern = tree(binding.pat, indent)
-        val rhs = assignmentBody(binding.rhs, indent)
+        val pattern = tree(binding.pat)
+        val rhs = assignmentBody(binding.rhs)
         pattern + rhs
       }
       case guard: Enumerator.Guard => {
-        val condition = parenthesized(tree(guard.cond, indent + 2, lineStart = true))
-        Doc.text("if ") + condition
+        val condition = parenthesized(tree(guard.cond, lineStart = true))
+        L.text("if ") + condition
       }
       case attempted: Term.TryClause => {
-        val body = requiredBlock(attempted.expr, indent)
+        val body = requiredBlock(attempted.expr)
         val handler = attempted.catchClause.map {
-          case value: Term => requiredBlock(value, indent)
-          case value => tree(value, indent)
+          case value: Term => requiredBlock(value)
+          case value => tree(value)
         }
-        val finalizer = attempted.finallyp.map(requiredBlock(_, indent))
-        Doc.text("try ") + body + handler.fold(Doc.empty)(Doc.text(" catch ") + _) +
-          finalizer.fold(Doc.empty)(Doc.text(" finally ") + _)
+        val finalizer = attempted.finallyp.map(requiredBlock(_))
+        L.text("try ") + body + handler.fold(L.empty)(L.text(" catch ") + _) +
+          finalizer.fold(L.empty)(L.text(" finally ") + _)
       }
-      case cases: Type.CasesBlock => braces(statements(cases, cases.cases, indent + 2))
+      case cases: Type.CasesBlock => braces(statements(cases, cases.cases))
       case branch: TypeCase => {
-        val pattern = tree(branch.pat, indent)
-        val body = tree(branch.body, indent)
+        val pattern = tree(branch.pat)
+        val body = tree(branch.body)
         casePrefix + pattern + functionArrow + body
       }
-      case _: Type.CapturesAny => Doc.empty
-      case captures: Type.CapturesSet => clause(captures, captures.values, "{", "}", indent)
-      case comment: Tree.Comment => verbatim(comment.parts.iterator.map(_.value).mkString, indent)
-      case comments: Tree.Comments => Doc.stack(comments.values.iterator.map(tree(_, indent)).toVector)
+      case _: Type.CapturesAny => L.empty
+      case captures: Type.CapturesSet => clause(captures, captures.values, "{", "}")
+      case comment: Tree.Comment => verbatim(comment.parts.iterator.map(_.value).mkString)
+      case comments: Tree.Comments => L.stack(comments.values.iterator.map(tree(_)).toVector)
       case _: Defn.Macro | _: Type.Existential | _: Type.Bounds |
           _: MultiSource | _: scala.meta.internal.trees.Quasi =>
         throw FormatError.Unsupported(value.productPrefix)

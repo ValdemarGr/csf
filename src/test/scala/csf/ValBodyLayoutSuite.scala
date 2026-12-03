@@ -52,15 +52,24 @@ class ValBodyLayoutSuite extends FunSuite {
     }
   }
 
-  test("call arguments wrap with the opener next to equals even when the opener overflows") {
+  test("a call moves below equals before wrapping its arguments") {
     val source = "val x = MyDatatype(first, second, third)"
-    val columns = "val x = MyDatatype(".length
-    val expected = "val x = MyDatatype(\n  first,\n  second,\n  third\n)\n"
+    val call = "  MyDatatype(first, second, third)"
 
-    assertEquals(format(source, columns), expected)
-    assertEquals(format(source, columns - 1), expected)
+    assertEquals(format(source, call.length), s"val x =\n$call\n")
+    assertEquals(format(source, call.length - 1),
+      "val x =\n  MyDatatype(\n    first,\n    second,\n    third\n  )\n")
     assertEquals(format("val x = /* call */ MyDatatype(first, second, third)"),
       "val x =\n  /* call */\n  MyDatatype(first, second, third)\n")
+  }
+
+  test("a generic call moves below equals before wrapping its type arguments") {
+    val call = "  enumType[Filter](\"CreditlinkFilterDefinition\", \"DONE\")"
+    val source = "val statusFilter: Enum[Filter] =" + call.drop(1)
+
+    assertEquals(format(source, call.length), s"val statusFilter: Enum[Filter] =\n$call\n")
+    assertEquals(format(source, call.length - 1),
+      "val statusFilter: Enum[Filter] =\n  enumType[Filter](\n    \"CreditlinkFilterDefinition\",\n    \"DONE\"\n  )\n")
   }
 
   test("mandatory multiline conditional and match RHS expressions start below equals") {

@@ -29,7 +29,7 @@ libraryDependencies ++= Seq(
   "co.fs2" %% "fs2-core" % fs2Version,
   "co.fs2" %% "fs2-io" % fs2Version,
   "org.scalameta" %% "scalameta" % "4.17.4",
-  "org.typelevel" %% "paiges-core" % "0.4.4",
+  "org.typelevel" %% "paiges-core" % "0.4.4" % Test,
   "com.monovore" %% "decline-effect" % "2.6.2",
   "org.tomlj" % "tomlj" % "1.1.1",
   "io.github.java-diff-utils" % "java-diff-utils" % "4.18",
